@@ -4,6 +4,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.stats.Stats;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.animal.IronGolem;
@@ -16,6 +17,8 @@ import net.minecraft.world.item.FishingRodItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.Comparator;
 import java.util.List;
@@ -57,7 +60,8 @@ public class GregDialogueEngine {
         TELLING_JOKES,
         WAIT_APOLOGY,
         ASKED_FOR_FOOD,
-        PLAYING_RPS
+        PLAYING_RPS,
+        WAIT_DIAMOND_COUNT
     }
 
     private static final String[] RPS_NAMES = {"камень", "ножницы", "бумага"};
@@ -74,13 +78,72 @@ public class GregDialogueEngine {
         }
         greg.setPendingTopic(PendingTopic.WAIT_APOLOGY);
         greg.openChatSession(400);
-        greg.chatToOwner(player, GregSpeech.strikeRefuse());
+        String msg = greg.getDominantTrait() == GregEntity.RelationshipTrait.ABUSIVE
+                ? GregSpeech.traitStrikeAbusive()
+                : GregSpeech.strikeRefuse();
+        greg.chatToOwner(player, msg);
         return true;
+    }
+
+    public static boolean isHighStress(GregEntity greg, Player owner) {
+        if (greg.getHealth() <= greg.getMaxHealth() * 0.35f) {
+            return true;
+        }
+        if (owner != null && owner.getHealth() <= owner.getMaxHealth() * 0.35f) {
+            return true;
+        }
+        List<Creeper> creepers = greg.level().getEntitiesOfClass(
+                Creeper.class,
+                greg.getBoundingBox().inflate(8.0),
+                Creeper::isAlive
+        );
+        if (!creepers.isEmpty()) {
+            return true;
+        }
+        List<Monster> monsters = greg.level().getEntitiesOfClass(
+                Monster.class,
+                greg.getBoundingBox().inflate(8.0),
+                Monster::isAlive
+        );
+        if (monsters.size() >= 3) {
+            return true;
+        }
+        if (!monsters.isEmpty() && greg.level().getMaxLocalRawBrightness(greg.blockPosition()) < 6) {
+            return true;
+        }
+        return false;
+    }
+
+    public static String buildRiskForecast(GregEntity greg, GregCommandParser.Action action) {
+        if (action != GregCommandParser.Action.CHOP_WOOD
+                && action != GregCommandParser.Action.FISH
+                && action != GregCommandParser.Action.GUARD) {
+            return "";
+        }
+        long dayTime = greg.level().getDayTime() % 24000L;
+        boolean night = dayTime >= 13000L && dayTime <= 23000L;
+        boolean storm = greg.level().isThundering();
+        boolean lowHp = greg.getHealth() < greg.getMaxHealth() * 0.6f;
+        boolean bareHand = greg.getMainHandItem().isEmpty()
+                && (action == GregCommandParser.Action.CHOP_WOOD || action == GregCommandParser.Action.GUARD);
+
+        if (!night && !storm && !lowHp && !bareHand) {
+            return "";
+        }
+
+        int chance = 78;
+        if (night) chance -= 22;
+        if (storm) chance -= 15;
+        if (lowHp) chance -= 28;
+        if (bareHand) chance -= 20;
+        chance = Math.max(8, Math.min(85, chance + greg.getRandom().nextInt(11) - 5));
+        return " " + GregSpeech.riskForecast(chance);
     }
 
     public static void onReceivedFood(GregEntity greg, Player owner) {
         if (owner == null) return;
         greg.recordEvent(EventType.GOT_FOOD, "");
+        greg.addTrait(GregEntity.RelationshipTrait.GENEROUS, 2);
         boolean wasOnStrike = greg.isOnStrike();
         greg.adjustMood(15);
         if (wasOnStrike) {
@@ -111,6 +174,7 @@ public class GregDialogueEngine {
         if (!isCheat) return;
 
         greg.incrementOwnerCheatsCount();
+        greg.addTrait(GregEntity.RelationshipTrait.CHEATER, 2);
         greg.recordEvent(EventType.OWNER_CHEATED, lowerCmd);
 
         if (!greg.canCommentCheat()) {
@@ -165,6 +229,16 @@ public class GregDialogueEngine {
     ) {
         greg.openChatSession(400);
         MoodTier tier = fromMood(greg.getMood());
+
+        // В состоянии сильного стресса переходим на короткие нервные команды
+        if (isHighStress(greg, player)
+                && (cmd.action() == GregCommandParser.Action.UNKNOWN
+                || cmd.action() == GregCommandParser.Action.CHAT_HOW_ARE_YOU
+                || cmd.action() == GregCommandParser.Action.CHAT_WHAT_TO_DO
+                || cmd.action() == GregCommandParser.Action.CHAT_DANGER)) {
+            greg.chatToOwner(player, GregSpeech.stressBark());
+            return;
+        }
 
         // Анти-попугай (не ругаем за шутки и мини-игры)
         String repeatPrefix = "";
@@ -247,20 +321,38 @@ public class GregDialogueEngine {
                 reply = GregSpeech.negationAck(kind);
             }
             case CHAT_WHY_ANGRY -> {
+                GregEntity.RelationshipTrait dom = greg.getDominantTrait();
                 if (greg.getMood() > -10) {
                     reply = GregSpeech.whyAngryNotAngry();
                 } else if (greg.hasRecentEvent(EventType.FRIENDLY_FIRE)) {
                     reply = GregSpeech.whyAngryFriendlyFire();
                 } else if (greg.hasRecentEvent(EventType.CHOPPED_BAREHAND)) {
                     reply = GregSpeech.whyAngryBarehand();
+                } else if (dom == GregEntity.RelationshipTrait.ABUSIVE) {
+                    reply = GregSpeech.traitStrikeAbusive();
+                } else if (dom == GregEntity.RelationshipTrait.CHEATER) {
+                    reply = GregSpeech.roastAfterCheat();
                 } else {
                     reply = GregSpeech.whyAngryGeneral();
                 }
             }
-            case CHAT_RESPECT -> reply = GregSpeech.chatRespect(tier);
-            case CHAT_WHO_IS_COOLER -> reply = greg.hasRecentEvent(EventType.OWNER_CHEATED)
-                    ? GregSpeech.roastAfterCheat()
-                    : GregSpeech.chatWhoIsCooler(tier);
+            case CHAT_RESPECT -> {
+                GregEntity.RelationshipTrait dom = greg.getDominantTrait();
+                reply = dom != GregEntity.RelationshipTrait.NONE
+                        ? GregSpeech.traitRespect(dom)
+                        : GregSpeech.chatRespect(tier);
+            }
+            case CHAT_WHO_IS_COOLER -> {
+                GregEntity.RelationshipTrait dom = greg.getDominantTrait();
+                if (greg.hasRecentEvent(EventType.OWNER_CHEATED)) {
+                    reply = GregSpeech.roastAfterCheat();
+                } else if (dom != GregEntity.RelationshipTrait.NONE && greg.getRandom().nextBoolean()) {
+                    reply = GregSpeech.traitCooler(dom);
+                } else {
+                    reply = GregSpeech.chatWhoIsCooler(tier);
+                }
+            }
+            case CHAT_MEMORY_PLACES -> reply = buildMemoryPlacesReply(greg, cmd.textA());
             case CHAT_BET -> reply = GregSpeech.chatBet();
             case CHAT_COIN_FLIP -> {
                 int roll = greg.getRandom().nextInt(100);
@@ -276,10 +368,15 @@ public class GregDialogueEngine {
                 if (("rich".equals(state) || "genius".equals(state)) && greg.hasRecentEvent(EventType.OWNER_CHEATED)) {
                     reply = GregSpeech.roastAfterCheat();
                 } else if ("rich".equals(state)) {
-                    boolean playerValuable = isValuableItem(player.getMainHandItem()) || isValuableItem(player.getOffhandItem());
-                    reply = (playerValuable || greg.hasValuablesInBackpack())
-                            ? GregSpeech.stateRichShare()
-                            : GregSpeech.stateRichBroke();
+                    if (greg.getRandom().nextBoolean()) {
+                        greg.setPendingTopic(PendingTopic.WAIT_DIAMOND_COUNT);
+                        reply = GregSpeech.askDiamondCount();
+                    } else {
+                        boolean playerValuable = isValuableItem(player.getMainHandItem()) || isValuableItem(player.getOffhandItem());
+                        reply = (playerValuable || greg.hasValuablesInBackpack())
+                                ? GregSpeech.stateRichShare()
+                                : GregSpeech.stateRichBroke();
+                    }
                 } else {
                     reply = GregSpeech.playerState(state);
                 }
@@ -296,6 +393,7 @@ public class GregDialogueEngine {
             }
             case CHAT_INSULT -> {
                 greg.adjustMood(-12);
+                greg.addTrait(GregEntity.RelationshipTrait.ABUSIVE, 1);
                 greg.setPendingTopic(PendingTopic.WAIT_APOLOGY);
                 reply = GregSpeech.chatInsult(fromMood(greg.getMood()));
                 MemoryEvent mem = greg.getLatestMemoryEvent();
@@ -372,6 +470,7 @@ public class GregDialogueEngine {
     private static void handleApology(GregEntity greg, Player player) {
         boolean wasOnStrike = greg.isOnStrike();
         greg.adjustMood(18);
+        greg.addTrait(GregEntity.RelationshipTrait.GENEROUS, 1);
         if (wasOnStrike && greg.getMood() < -15) {
             greg.setMood(-15);
         }
@@ -400,10 +499,31 @@ public class GregDialogueEngine {
                 } else if ((playerMove == 0 && gregMove == 1)
                         || (playerMove == 1 && gregMove == 2)
                         || (playerMove == 2 && gregMove == 0)) {
-                    greg.adjustMood(3);
+                    greg.adjustMood(4);
+                    greg.addTrait(GregEntity.RelationshipTrait.RELIABLE, 1);
                     greg.chatToOwner(player, GregSpeech.rpsPlayerWin(pName, gName));
                 } else {
-                    greg.chatToOwner(player, GregSpeech.rpsGregWin(pName, gName));
+                    greg.chatToOwner(player, GregSpeech.rpsTauntWin(pName, gName));
+                }
+                return true;
+            }
+        }
+
+        // Встречный вопрос на 2-3 хода: «ну и сколько у тебя алмазов?»
+        if (topic == PendingTopic.WAIT_DIAMOND_COUNT) {
+            int count = GregCommandParser.parseDiamondCountAnswer(rawText);
+            if (count >= 0) {
+                greg.setPendingTopic(PendingTopic.NONE);
+                greg.openChatSession(400);
+                if (count == 0) {
+                    greg.chatToOwner(player, GregSpeech.diamondCountZero());
+                } else if (count <= 15) {
+                    greg.chatToOwner(player, GregSpeech.diamondCountSmall(count));
+                } else if (count <= 63) {
+                    greg.chatToOwner(player, GregSpeech.diamondCountMedium(count));
+                } else {
+                    greg.addTrait(GregEntity.RelationshipTrait.CHEATER, 1);
+                    greg.chatToOwner(player, GregSpeech.diamondCountHuge(count));
                 }
                 return true;
             }
@@ -579,7 +699,13 @@ public class GregDialogueEngine {
             return GregSpeech.nearbyMobRedirect(m.getName().getString(), isCreeper);
         }
 
-        // 3. Конструктор фраз из 3 частей (~55% случаев) или готовый пул по MoodTier
+        // 3. Скрытая черта отношения (~25%)
+        GregEntity.RelationshipTrait dominant = greg.getDominantTrait();
+        if (dominant != GregEntity.RelationshipTrait.NONE && greg.getRandom().nextFloat() < 0.25f) {
+            return GregSpeech.traitBanter(dominant);
+        }
+
+        // 4. Конструктор фраз из 3 частей (~55% случаев) или готовый пул по MoodTier
         if (greg.getRandom().nextFloat() < 0.55f) {
             String fact = pickCurrentWorldFact(greg);
             if (fact != null) {
@@ -656,10 +782,48 @@ public class GregDialogueEngine {
     }
 
     public static void tickSituationalChatter(GregEntity greg, Player owner, boolean inCombat) {
-        if (inCombat || greg.isAwaitingDeliveryChoice() || greg.tickCount % 40 != 0) {
+        if (greg.isAwaitingDeliveryChoice() || greg.tickCount % 40 != 0) {
             return;
         }
-        if (greg.distanceToSqr(owner) > 400.0) {
+        String currentDim = greg.level().dimension().location().toString();
+
+        // Аномалии (телепорт игрока >28 блоков за 2 сек и внезапно опустевшая рука)
+        Vec3 ownerPosNow = owner.position();
+        Vec3 prevPos = greg.getLastOwnerPos();
+        if (prevPos != null && owner.isAlive() && greg.canWarnAnomaly()) {
+            double jumpSq = ownerPosNow.distanceToSqr(prevPos);
+            if (jumpSq > 28.0 * 28.0 && greg.distanceToSqr(owner) <= 900.0) {
+                greg.chatToOwner(owner, GregSpeech.anomalyTeleport());
+                greg.resetAnomalyCooldown();
+                greg.setLastOwnerPos(ownerPosNow);
+                return;
+            }
+        }
+        greg.setLastOwnerPos(ownerPosNow);
+
+        // Трекинг AFK игрока
+        Vec3 afkPos = greg.getAfkCheckPos();
+        if (afkPos != null && ownerPosNow.distanceToSqr(afkPos) < 0.25) {
+            greg.addOwnerAfkTicks(40);
+        } else {
+            greg.setAfkCheckPos(ownerPosNow);
+            greg.resetOwnerAfkTicks();
+        }
+
+        // Трекинг внезапной пропажи дорогого предмета / стака из руки игрока
+        ItemStack handNow = owner.getMainHandItem();
+        String handCatNow = classifyOwnerHand(handNow);
+        String prevHandCat = greg.getLastOwnerHandCategory();
+        greg.setLastOwnerHandCategory(handCatNow);
+        if ("VALUABLE".equals(prevHandCat) && "EMPTY".equals(handCatNow)
+                && greg.canWarnAnomaly() && greg.distanceToSqr(owner) <= 400.0
+                && greg.getRandom().nextFloat() < 0.25f) {
+            greg.chatToOwner(owner, GregSpeech.anomalyEmptyHand());
+            greg.resetAnomalyCooldown();
+            return;
+        }
+
+        if (inCombat || greg.distanceToSqr(owner) > 400.0) {
             return;
         }
 
@@ -681,14 +845,75 @@ public class GregDialogueEngine {
             return;
         }
 
-        // 3. Опасность рядом с игроком (TNT/лава у базы, лава рядом с ногами, крутой обрыв)
+        // 3. Рутина: AFK (2 мин), почти сломанный инструмент игрока, недосып (фантомы)
+        if (greg.canWarnAfk() && greg.getOwnerAfkTicks() >= 2400) {
+            greg.chatToOwner(owner, GregSpeech.routineAfk());
+            greg.resetAfkWarnCooldown();
+            return;
+        }
+        if (greg.canWarnOwnerTool() && !handNow.isEmpty() && handNow.isDamageableItem()) {
+            int max = handNow.getMaxDamage();
+            int rem = max - handNow.getDamageValue();
+            if (rem > 0 && rem <= Math.max(12, max / 10)) {
+                greg.chatToOwner(owner, GregSpeech.routineLowDurability(handNow.getHoverName().getString(), rem));
+                greg.resetOwnerToolWarnCooldown();
+                return;
+            }
+        }
+        if (greg.canWarnPhantoms() && owner instanceof ServerPlayer sp) {
+            int timeSinceRest = sp.getStats().getValue(Stats.CUSTOM.get(Stats.TIME_SINCE_REST));
+            if (timeSinceRest >= 72000) {
+                greg.addTrait(GregEntity.RelationshipTrait.RECKLESS, 1);
+                greg.chatToOwner(owner, GregSpeech.routinePhantoms());
+                greg.resetPhantomWarnCooldown();
+                return;
+            }
+        }
+
+        // 4. Опасность рядом с игроком (TNT/лава у базы, лава рядом с ногами, крутой обрыв)
         if (greg.canWarnHazard() && isOwnerNearHazard(greg, owner)) {
             greg.chatToOwner(owner, GregSpeech.ownerNearHazard());
             greg.resetHazardCooldown();
             return;
         }
 
-        // 4. Точки интереса (железный голем, жители) в радиусе 12 блоков
+        // 5. Сканирование точек интереса (портал Незера / редкий биом)
+        if (greg.canScanPoi()) {
+            greg.resetPoiScanCooldown();
+            BlockPos origin = greg.blockPosition();
+            for (int dx = -8; dx <= 8; dx += 2) {
+                for (int dz = -8; dz <= 8; dz += 2) {
+                    for (int dy = -2; dy <= 3; dy++) {
+                        BlockPos p = origin.offset(dx, dy, dz);
+                        if (greg.level().getBlockState(p).is(Blocks.NETHER_PORTAL)) {
+                            greg.recordPoi(p, "PORTAL", currentDim);
+                            dx = 99;
+                            dz = 99;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (greg.getLastPoiPos() == null) {
+                String biomePath = greg.level().getBiome(origin).unwrapKey()
+                        .map(k -> k.location().getPath()).orElse("");
+                if (biomePath.equals("cherry_grove") || biomePath.equals("deep_dark")
+                        || biomePath.equals("mushroom_fields") || biomePath.equals("badlands")
+                        || biomePath.equals("ice_spikes")) {
+                    greg.recordPoi(origin, "BIOME_RARE", currentDim);
+                }
+            }
+        }
+
+        // 6. Точки интереса (железный голем, жители) в радиусе 12 блоков
+        List<Villager> villagers = greg.level().getEntitiesOfClass(
+                Villager.class,
+                greg.getBoundingBox().inflate(12.0),
+                Villager::isAlive
+        );
+        if (!villagers.isEmpty()) {
+            greg.recordPoi(villagers.get(0).blockPosition(), "VILLAGE", currentDim);
+        }
         if (greg.canCommentPoi()) {
             List<IronGolem> golems = greg.level().getEntitiesOfClass(
                     IronGolem.class,
@@ -700,16 +925,83 @@ public class GregDialogueEngine {
                 greg.resetPoiCooldown();
                 return;
             }
-            List<Villager> villagers = greg.level().getEntitiesOfClass(
-                    Villager.class,
-                    greg.getBoundingBox().inflate(12.0),
-                    Villager::isAlive
-            );
             if (!villagers.isEmpty()) {
                 greg.chatToOwner(owner, GregSpeech.poiVillager());
                 greg.resetPoiCooldown();
             }
         }
+    }
+
+    public static String poiLabelRu(String poiType) {
+        if (poiType == null) return "интересное место";
+        return switch (poiType) {
+            case "VILLAGE" -> "деревня";
+            case "PORTAL" -> "портал в Незер";
+            case "BIOME_RARE" -> "редкий биом";
+            default -> "метка";
+        };
+    }
+
+    private static String buildMemoryPlacesReply(GregEntity greg, String hint) {
+        String currentDim = greg.level().dimension().location().toString();
+        BlockPos deathPos = greg.getLastDeathPos();
+        String deathDim = greg.getLastDeathDim();
+        BlockPos poiPos = greg.getLastPoiPos();
+        String poiType = greg.getLastPoiType();
+        String poiDim = greg.getLastPoiDim();
+
+        String h = hint == null ? "all" : hint;
+        if ("death".equals(h)) {
+            return formatMemoryPlace(greg, "место твоей смерти", deathPos, deathDim, currentDim);
+        }
+        if ("village".equals(h)) {
+            if ("VILLAGE".equals(poiType) && poiPos != null) {
+                return formatMemoryPlace(greg, "деревня", poiPos, poiDim, currentDim);
+            }
+            return "Я пока деревню рядом не запоминал.";
+        }
+        if ("portal".equals(h)) {
+            if ("PORTAL".equals(poiType) && poiPos != null) {
+                return formatMemoryPlace(greg, "портал в Незер", poiPos, poiDim, currentDim);
+            }
+            return "Портал я пока не встречал и не записал.";
+        }
+
+        StringBuilder sb = new StringBuilder();
+        if (deathPos != null) {
+            sb.append(formatMemoryPlace(greg, "Место смерти", deathPos, deathDim, currentDim));
+        }
+        if (poiPos != null && poiType != null) {
+            if (!sb.isEmpty()) sb.append(" ");
+            sb.append(formatMemoryPlace(greg, poiLabelRu(poiType), poiPos, poiDim, currentDim));
+        }
+        return sb.isEmpty() ? GregSpeech.memoryPlaceNone() : sb.toString();
+    }
+
+    private static String formatMemoryPlace(GregEntity greg, String label, BlockPos target, String targetDim, String currentDim) {
+        if (target == null) {
+            return GregSpeech.memoryPlaceNone();
+        }
+        if (targetDim != null && !targetDim.equals(currentDim)) {
+            return GregSpeech.memoryPlaceOtherDim(label);
+        }
+        BlockPos origin = greg.blockPosition();
+        int dx = target.getX() - origin.getX();
+        int dz = target.getZ() - origin.getZ();
+        int dist = (int) Math.round(Math.sqrt(origin.distSqr(target)));
+        String dir;
+        if (Math.abs(dx) >= Math.abs(dz)) {
+            dir = dx >= 0 ? "на восток" : "на запад";
+        } else {
+            dir = dz >= 0 ? "на юг" : "на север";
+        }
+        return GregSpeech.memoryPlaceReply(label, dist, dir);
+    }
+
+    private static String classifyOwnerHand(ItemStack stack) {
+        if (stack.isEmpty()) return "EMPTY";
+        if (isValuableItem(stack) || stack.getCount() >= 64) return "VALUABLE";
+        return "OTHER";
     }
 
     public static boolean tryProactiveIdleOffer(GregEntity greg, Player owner) {

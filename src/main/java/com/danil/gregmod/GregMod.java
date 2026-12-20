@@ -314,6 +314,8 @@ public class GregMod implements ModInitializer {
                     arriveMsg = GregSpeech.arriveAtPlayerLowHp();
                 } else if (player.blockPosition().getY() < 48 && !player.serverLevel().canSeeSky(player.blockPosition())) {
                     arriveMsg = GregSpeech.arriveAtPlayerUnderground();
+                } else if (GregDialogueEngine.isHighStress(greg, player)) {
+                    arriveMsg = GregSpeech.stressBark();
                 } else {
                     arriveMsg = GregSpeech.teleport();
                 }
@@ -333,7 +335,8 @@ public class GregMod implements ModInitializer {
             case GUARD -> {
                 greg.setMode(GregEntity.Mode.GUARD);
                 greg.openChatSession(400);
-                say(player, GregSpeech.guard(tier) + queueSuffix + shoutSuffix);
+                String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
+                say(player, GregSpeech.guard(tier) + risk + queueSuffix + shoutSuffix);
             }
             case STATUS -> {
                 greg.openChatSession(400);
@@ -359,12 +362,14 @@ public class GregMod implements ModInitializer {
                 boolean hasTool = !greg.getMainHandItem().isEmpty();
                 greg.startChoppingWood(cmd.amount());
                 greg.openChatSession(400);
-                say(player, GregSpeech.chopStart(cmd.amount(), hasTool, tier) + queueSuffix + shoutSuffix);
+                String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
+                say(player, GregSpeech.chopStart(cmd.amount(), hasTool, tier) + risk + queueSuffix + shoutSuffix);
             }
             case FISH -> {
                 greg.openChatSession(400);
                 if (greg.startFishing(cmd.amount())) {
-                    say(player, GregSpeech.fishStart(cmd.amount(), tier) + queueSuffix + shoutSuffix);
+                    String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
+                    say(player, GregSpeech.fishStart(cmd.amount(), tier) + risk + queueSuffix + shoutSuffix);
                 } else {
                     greg.clearQueuedTask();
                     say(player, GregSpeech.fishNoRod() + shoutSuffix);

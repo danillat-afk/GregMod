@@ -66,6 +66,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -91,6 +92,15 @@ public class GregEntity extends PathfinderMob {
         TO_OWNER,
         TO_CHEST,
         KEEP
+    }
+
+    public enum RelationshipTrait {
+        NONE,
+        GENEROUS,
+        CHEATER,
+        ABUSIVE,
+        RECKLESS,
+        RELIABLE
     }
 
     private enum NavStatus {
@@ -232,6 +242,28 @@ public class GregEntity extends PathfinderMob {
     private String lastChatKey = "";
     private int repeatCount = 0;
     private int repeatResetTicks = 0;
+
+    // Скрытые черты отношения (без UI-шкал, влияют только на поведение и речь)
+    private final EnumMap<RelationshipTrait, Integer> hiddenTraits = new EnumMap<>(RelationshipTrait.class);
+
+    // Пространственная память (место смерти игрока и найденные точки интереса)
+    private BlockPos lastDeathPos = null;
+    private String lastDeathDim = null;
+    private BlockPos lastPoiPos = null;
+    private String lastPoiType = null;
+    private String lastPoiDim = null;
+
+    // Отслеживание аномалий и рутины игрока
+    private Vec3 lastOwnerPos = null;
+    private String lastOwnerHandCategory = "";
+    private int anomalyCooldown = 0;
+    private int ownerRespawnGrace = 0;
+    private Vec3 afkCheckPos = null;
+    private int ownerAfkTicks = 0;
+    private int afkWarnCooldown = 0;
+    private int ownerToolWarnCooldown = 0;
+    private int phantomWarnCooldown = 0;
+    private int poiScanCooldown = 0;
 
     private int searchCooldown = 0;
 
@@ -424,6 +456,65 @@ public class GregEntity extends PathfinderMob {
         this.lastSafeFoodCount = countSafeFoodItems();
     }
 
+    public void addTrait(RelationshipTrait trait, int delta) {
+        if (trait == null || trait == RelationshipTrait.NONE || delta == 0) return;
+        int next = Math.max(0, Math.min(100, this.hiddenTraits.getOrDefault(trait, 0) + delta));
+        this.hiddenTraits.put(trait, next);
+    }
+
+    public RelationshipTrait getDominantTrait() {
+        RelationshipTrait best = RelationshipTrait.NONE;
+        int bestVal = 2; // порог >= 3
+        for (RelationshipTrait t : RelationshipTrait.values()) {
+            if (t == RelationshipTrait.NONE) continue;
+            int val = this.hiddenTraits.getOrDefault(t, 0);
+            if (val > bestVal) {
+                bestVal = val;
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    public void recordDeathPos(BlockPos pos, String dim) {
+        this.lastDeathPos = pos == null ? null : pos.immutable();
+        this.lastDeathDim = dim;
+    }
+
+    public void recordPoi(BlockPos pos, String type, String dim) {
+        this.lastPoiPos = pos == null ? null : pos.immutable();
+        this.lastPoiType = type;
+        this.lastPoiDim = dim;
+    }
+
+    public BlockPos getLastDeathPos() { return this.lastDeathPos; }
+    public String getLastDeathDim() { return this.lastDeathDim; }
+    public BlockPos getLastPoiPos() { return this.lastPoiPos; }
+    public String getLastPoiType() { return this.lastPoiType; }
+    public String getLastPoiDim() { return this.lastPoiDim; }
+
+    public Vec3 getLastOwnerPos() { return this.lastOwnerPos; }
+    public void setLastOwnerPos(Vec3 pos) { this.lastOwnerPos = pos; }
+    public String getLastOwnerHandCategory() { return this.lastOwnerHandCategory; }
+    public void setLastOwnerHandCategory(String cat) { this.lastOwnerHandCategory = cat == null ? "" : cat; }
+    public boolean canWarnAnomaly() { return this.anomalyCooldown <= 0 && this.ownerRespawnGrace <= 0; }
+    public void resetAnomalyCooldown() { this.anomalyCooldown = 300; }
+
+    public Vec3 getAfkCheckPos() { return this.afkCheckPos; }
+    public void setAfkCheckPos(Vec3 pos) { this.afkCheckPos = pos; }
+    public int getOwnerAfkTicks() { return this.ownerAfkTicks; }
+    public void addOwnerAfkTicks(int delta) { this.ownerAfkTicks += delta; }
+    public void resetOwnerAfkTicks() { this.ownerAfkTicks = 0; }
+
+    public boolean canWarnAfk() { return this.afkWarnCooldown <= 0; }
+    public void resetAfkWarnCooldown() { this.afkWarnCooldown = 3600; }
+    public boolean canWarnOwnerTool() { return this.ownerToolWarnCooldown <= 0; }
+    public void resetOwnerToolWarnCooldown() { this.ownerToolWarnCooldown = 2400; }
+    public boolean canWarnPhantoms() { return this.phantomWarnCooldown <= 0; }
+    public void resetPhantomWarnCooldown() { this.phantomWarnCooldown = 4800; }
+    public boolean canScanPoi() { return this.poiScanCooldown <= 0; }
+    public void resetPoiScanCooldown() { this.poiScanCooldown = 80; }
+
     public void onFishingAborted(Player owner) {
         if (this.fishActualFishCaught == 0) {
             recordEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY, "");
@@ -553,6 +644,7 @@ public class GregEntity extends PathfinderMob {
             if (attacker != null && this.ownerUuid != null && this.ownerUuid.equals(attacker.getUUID())) {
                 adjustMood(-8);
                 this.ownerHitsCount++;
+                addTrait(RelationshipTrait.ABUSIVE, 2);
                 recordEvent(GregDialogueEngine.EventType.FRIENDLY_FIRE, "");
                 if (this.friendlyFireCooldown <= 0) {
                     chat(owner, GregSpeech.hitByOwner());
@@ -628,6 +720,26 @@ public class GregEntity extends PathfinderMob {
         data.putInt("StatGregDeaths", this.gregDeathsCount);
         data.putInt("StatOwnerDeaths", this.ownerDeathsSeen);
         data.putInt("StatOwnerCheats", this.ownerCheatsCount);
+        CompoundTag traitsTag = new CompoundTag();
+        for (RelationshipTrait t : RelationshipTrait.values()) {
+            if (t == RelationshipTrait.NONE) continue;
+            int v = this.hiddenTraits.getOrDefault(t, 0);
+            if (v > 0) traitsTag.putInt(t.name(), v);
+        }
+        data.put("GregTraits", traitsTag);
+        if (this.lastDeathPos != null) {
+            data.putInt("LastDeathX", this.lastDeathPos.getX());
+            data.putInt("LastDeathY", this.lastDeathPos.getY());
+            data.putInt("LastDeathZ", this.lastDeathPos.getZ());
+            if (this.lastDeathDim != null) data.putString("LastDeathDim", this.lastDeathDim);
+        }
+        if (this.lastPoiPos != null && this.lastPoiType != null) {
+            data.putInt("LastPoiX", this.lastPoiPos.getX());
+            data.putInt("LastPoiY", this.lastPoiPos.getY());
+            data.putInt("LastPoiZ", this.lastPoiPos.getZ());
+            data.putString("LastPoiType", this.lastPoiType);
+            if (this.lastPoiDim != null) data.putString("LastPoiDim", this.lastPoiDim);
+        }
         token.set(DataComponents.CUSTOM_DATA, CustomData.of(data));
         return token;
     }
@@ -660,6 +772,18 @@ public class GregEntity extends PathfinderMob {
         this.gregDeathsCount = data.getInt("StatGregDeaths");
         this.ownerDeathsSeen = data.getInt("StatOwnerDeaths");
         this.ownerCheatsCount = data.getInt("StatOwnerCheats");
+        if (data.contains("GregTraits", Tag.TAG_COMPOUND)) {
+            loadTraitsFromTag(data.getCompound("GregTraits"));
+        }
+        if (data.contains("LastDeathX") && data.contains("LastDeathY") && data.contains("LastDeathZ")) {
+            this.lastDeathPos = new BlockPos(data.getInt("LastDeathX"), data.getInt("LastDeathY"), data.getInt("LastDeathZ"));
+            this.lastDeathDim = data.contains("LastDeathDim") ? data.getString("LastDeathDim") : null;
+        }
+        if (data.contains("LastPoiX") && data.contains("LastPoiY") && data.contains("LastPoiZ") && data.contains("LastPoiType")) {
+            this.lastPoiPos = new BlockPos(data.getInt("LastPoiX"), data.getInt("LastPoiY"), data.getInt("LastPoiZ"));
+            this.lastPoiType = data.getString("LastPoiType");
+            this.lastPoiDim = data.contains("LastPoiDim") ? data.getString("LastPoiDim") : null;
+        }
         recordEvent(GregDialogueEngine.EventType.REVIVED, "");
         this.mode = Mode.FOLLOW;
     }
@@ -929,6 +1053,7 @@ public class GregEntity extends PathfinderMob {
         this.setTarget(null);
         if (this.getMainHandItem().isEmpty()) {
             adjustMood(-4);
+            addTrait(RelationshipTrait.ABUSIVE, 1);
             recordEvent(GregDialogueEngine.EventType.CHOPPED_BAREHAND, "");
         }
     }
@@ -1225,8 +1350,12 @@ public class GregEntity extends PathfinderMob {
         boolean ownerAliveNow = owner.isAlive();
         if (this.lastOwnerAlive && !ownerAliveNow) {
             this.ownerDeathsSeen++;
+            addTrait(RelationshipTrait.RECKLESS, 2);
+            recordDeathPos(owner.blockPosition(), owner.level().dimension().location().toString());
             chat(owner, GregSpeech.ownerDied());
         } else if (!this.lastOwnerAlive && ownerAliveNow) {
+            this.ownerRespawnGrace = 100;
+            this.lastOwnerPos = owner.position();
             chat(owner, GregSpeech.ownerRespawned());
         }
         this.lastOwnerAlive = ownerAliveNow;
@@ -1246,8 +1375,10 @@ public class GregEntity extends PathfinderMob {
             }
 
             if (owner.isOnFire()) {
+                addTrait(RelationshipTrait.RECKLESS, 1);
                 recordEvent(GregDialogueEngine.EventType.OWNER_ON_FIRE, "");
             } else if (ownerHpNow <= 6.0f) {
+                addTrait(RelationshipTrait.RECKLESS, 1);
                 recordEvent(GregDialogueEngine.EventType.OWNER_NEAR_DEATH, "");
             }
 
@@ -1287,6 +1418,7 @@ public class GregEntity extends PathfinderMob {
                 if (this.gearCommentCooldown <= 0) {
                     if (currentScore >= this.lastGearScore + 3) {
                         adjustMood(6);
+                        addTrait(RelationshipTrait.GENEROUS, 2);
                         chat(owner, GregSpeech.gearUpgrade());
                         this.gearCommentCooldown = 160;
                     } else if (currentScore == 0 && this.lastGearScore >= 3) {
@@ -1356,6 +1488,18 @@ public class GregEntity extends PathfinderMob {
         }
 
         if ((this.mode == Mode.STAY || this.mode == Mode.FOLLOW) && this.random.nextInt(2) == 0) {
+            if (this.lastPoiPos != null
+                    && this.lastPoiType != null
+                    && this.lastPoiDim != null
+                    && this.lastPoiDim.equals(this.level().dimension().location().toString())) {
+                int dist = (int) Math.round(Math.sqrt(this.blockPosition().distSqr(this.lastPoiPos)));
+                if (dist > 40 && this.random.nextFloat() < 0.20f) {
+                    String label = GregDialogueEngine.poiLabelRu(this.lastPoiType);
+                    chat(owner, GregSpeech.ambientPoiReminder(label, dist));
+                    this.ambientCooldown = 2400;
+                    return;
+                }
+            }
             if (this.random.nextFloat() < 0.35f && GregDialogueEngine.tryProactiveIdleOffer(this, owner)) {
                 this.ambientCooldown = 2200;
                 return;
@@ -1592,6 +1736,12 @@ public class GregEntity extends PathfinderMob {
         if (this.cheatCommentCooldown > 0) this.cheatCommentCooldown--;
         if (this.shoutCooldown > 0) this.shoutCooldown--;
         if (this.followArrivalCommentCooldown > 0) this.followArrivalCommentCooldown--;
+        if (this.anomalyCooldown > 0) this.anomalyCooldown--;
+        if (this.ownerRespawnGrace > 0) this.ownerRespawnGrace--;
+        if (this.afkWarnCooldown > 0) this.afkWarnCooldown--;
+        if (this.ownerToolWarnCooldown > 0) this.ownerToolWarnCooldown--;
+        if (this.phantomWarnCooldown > 0) this.phantomWarnCooldown--;
+        if (this.poiScanCooldown > 0) this.poiScanCooldown--;
         if (this.repeatResetTicks > 0) {
             this.repeatResetTicks--;
             if (this.repeatResetTicks == 0) {
@@ -1650,6 +1800,7 @@ public class GregEntity extends PathfinderMob {
         // Проверяем, не добил ли Грег свою предыдущую цель
         if (this.lastCombatTarget != null && (!this.lastCombatTarget.isAlive() || this.lastCombatTarget.isDeadOrDying())) {
             this.mobsKilledTotal++;
+            addTrait(RelationshipTrait.RELIABLE, 1);
             recordEvent(GregDialogueEngine.EventType.MOB_KILLED, this.lastCombatTarget.getName().getString());
             if (this.combatTalkCooldown <= 100) {
                 chat(owner, GregSpeech.mobKilled());
@@ -1791,6 +1942,7 @@ public class GregEntity extends PathfinderMob {
         if (this.distanceToSqr(Vec3.atCenterOf(this.homePos)) <= 9.0) {
             this.getNavigation().stop();
             resetNavigationState();
+            addTrait(RelationshipTrait.RELIABLE, 1);
             if (countOccupiedBackpackSlots() >= 18) {
                 chat(owner, GregSpeech.arriveHomeFull());
             } else {
@@ -2422,6 +2574,9 @@ public class GregEntity extends PathfinderMob {
     }
 
     private void finishChopping(Player owner, String message) {
+        if (this.woodCollected > 0) {
+            addTrait(RelationshipTrait.RELIABLE, 1);
+        }
         clearCurrentChopTarget();
         resetNavigationState();
         this.woodTargetAmount = 0;
@@ -2431,6 +2586,9 @@ public class GregEntity extends PathfinderMob {
     }
 
     private void finishFishing(Player owner, String message) {
+        if (this.fishActualFishCaught > 0) {
+            addTrait(RelationshipTrait.RELIABLE, 1);
+        }
         String finalMsg = message;
         if (this.fishCaught > 0 && this.fishActualFishCaught == 0 && !hasRecentEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY)) {
             recordEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY, "");
@@ -2831,6 +2989,26 @@ public class GregEntity extends PathfinderMob {
         tag.putInt("StatGregDeaths", this.gregDeathsCount);
         tag.putInt("StatOwnerDeaths", this.ownerDeathsSeen);
         tag.putInt("StatOwnerCheats", this.ownerCheatsCount);
+        CompoundTag traitsTag = new CompoundTag();
+        for (RelationshipTrait t : RelationshipTrait.values()) {
+            if (t == RelationshipTrait.NONE) continue;
+            int v = this.hiddenTraits.getOrDefault(t, 0);
+            if (v > 0) traitsTag.putInt(t.name(), v);
+        }
+        tag.put("GregTraits", traitsTag);
+        if (this.lastDeathPos != null) {
+            tag.putInt("LastDeathX", this.lastDeathPos.getX());
+            tag.putInt("LastDeathY", this.lastDeathPos.getY());
+            tag.putInt("LastDeathZ", this.lastDeathPos.getZ());
+            if (this.lastDeathDim != null) tag.putString("LastDeathDim", this.lastDeathDim);
+        }
+        if (this.lastPoiPos != null && this.lastPoiType != null) {
+            tag.putInt("LastPoiX", this.lastPoiPos.getX());
+            tag.putInt("LastPoiY", this.lastPoiPos.getY());
+            tag.putInt("LastPoiZ", this.lastPoiPos.getZ());
+            tag.putString("LastPoiType", this.lastPoiType);
+            if (this.lastPoiDim != null) tag.putString("LastPoiDim", this.lastPoiDim);
+        }
         tag.put("GregEquipment", saveContainerWithSlots(this.equipment));
         tag.put("GregInventory", saveContainerWithSlots(this.inventory));
     }
@@ -2877,6 +3055,18 @@ public class GregEntity extends PathfinderMob {
         this.gregDeathsCount = tag.getInt("StatGregDeaths");
         this.ownerDeathsSeen = tag.getInt("StatOwnerDeaths");
         this.ownerCheatsCount = tag.getInt("StatOwnerCheats");
+        if (tag.contains("GregTraits", Tag.TAG_COMPOUND)) {
+            loadTraitsFromTag(tag.getCompound("GregTraits"));
+        }
+        if (tag.contains("LastDeathX") && tag.contains("LastDeathY") && tag.contains("LastDeathZ")) {
+            this.lastDeathPos = new BlockPos(tag.getInt("LastDeathX"), tag.getInt("LastDeathY"), tag.getInt("LastDeathZ"));
+            this.lastDeathDim = tag.contains("LastDeathDim") ? tag.getString("LastDeathDim") : null;
+        }
+        if (tag.contains("LastPoiX") && tag.contains("LastPoiY") && tag.contains("LastPoiZ") && tag.contains("LastPoiType")) {
+            this.lastPoiPos = new BlockPos(tag.getInt("LastPoiX"), tag.getInt("LastPoiY"), tag.getInt("LastPoiZ"));
+            this.lastPoiType = tag.getString("LastPoiType");
+            this.lastPoiDim = tag.contains("LastPoiDim") ? tag.getString("LastPoiDim") : null;
+        }
         if (tag.contains("GregInventory", Tag.TAG_LIST)) {
             loadContainerWithSlots(this.inventory, tag.getList("GregInventory", Tag.TAG_COMPOUND), false);
             syncSafeFoodCount();
@@ -2889,6 +3079,16 @@ public class GregEntity extends PathfinderMob {
                 this.syncingEquipment = false;
             }
             syncEquipmentToEntity();
+        }
+    }
+
+    private void loadTraitsFromTag(CompoundTag traitsTag) {
+        this.hiddenTraits.clear();
+        for (RelationshipTrait t : RelationshipTrait.values()) {
+            if (t == RelationshipTrait.NONE) continue;
+            if (traitsTag.contains(t.name())) {
+                this.hiddenTraits.put(t, Math.max(0, traitsTag.getInt(t.name())));
+            }
         }
     }
 }

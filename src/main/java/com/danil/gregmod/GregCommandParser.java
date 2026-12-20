@@ -33,6 +33,7 @@ public class GregCommandParser {
         CHAT_BET,
         CHAT_COIN_FLIP,
         CHAT_RPS_START,
+        CHAT_MEMORY_PLACES,
         // Разговорник
         CHAT_GREETING,
         CHAT_HOW_ARE_YOU,
@@ -243,7 +244,25 @@ public class GregCommandParser {
             return new ParsedCommand(Action.CHAT_RPS_START, 0);
         }
 
-        // 9a. Оракул «А или Б» проверяем ДО одиночных слов вроде «рыба»/«дерево», если есть явный союз « или »
+        // 9a. Пространственная память (ПЕРЕД CHOP_WOOD и CHAT_PLAYER_STATE, чтобы «деревня» не ушла в «дерев», а «где я умер» в «я умер»)
+        if (containsAny(text,
+                "где я умер", "где сдох", "где моя смерть", "где вещи")) {
+            return new ParsedCommand(Action.CHAT_MEMORY_PLACES, 0, "death", null);
+        }
+
+        if (containsAny(text, "где деревня", "где жители")) {
+            return new ParsedCommand(Action.CHAT_MEMORY_PLACES, 0, "village", null);
+        }
+
+        if (containsAny(text, "где портал")) {
+            return new ParsedCommand(Action.CHAT_MEMORY_PLACES, 0, "portal", null);
+        }
+
+        if (containsAny(text, "что ты запомнил", "какие места запомнил", "что запомнил")) {
+            return new ParsedCommand(Action.CHAT_MEMORY_PLACES, 0, "all", null);
+        }
+
+        // 9b. Оракул «А или Б» проверяем ДО одиночных слов вроде «рыба»/«дерево», если есть явный союз « или »
         ParsedCommand orChoice = parseOrChoice(text);
         if (orChoice != null) {
             return orChoice;
@@ -539,6 +558,26 @@ public class GregCommandParser {
             return Action.DELIVERY_OWNER;
         }
         return Action.UNKNOWN;
+    }
+
+    public static int parseDiamondCountAnswer(String rawText) {
+        String text = normalize(rawText);
+        if (text.isEmpty()) return -1;
+        if (containsAny(text, "ноль", "нисколько", "нету", "пусто", "ни одного")
+                || containsWord(text.replaceAll("[!?.,]", " ").replaceAll("\\s+", " ").trim(), "нет")) {
+            return 0;
+        }
+        if (text.contains("стак")) {
+            return extractAmount(text, 64);
+        }
+        Matcher m = NUMBER_PATTERN.matcher(text);
+        if (m.find()) {
+            try {
+                int val = Integer.parseInt(m.group(1));
+                return Math.max(0, Math.min(val, 9999));
+            } catch (NumberFormatException ignored) {}
+        }
+        return -1;
     }
 
     public static int parseRpsMove(String rawText) {

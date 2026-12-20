@@ -1277,6 +1277,108 @@ public class GregSpeech {
     };
 
     // =========================================================================
+    // МОЗГ 3.0: СКРЫТЫЕ ЧЕРТЫ, СТРЕСС, РИСКИ, АНОМАЛИИ, ПАМЯТЬ МЕСТ, РУТИНА
+    // =========================================================================
+
+    private static final String[] TRAIT_BANTER_GENEROUS = {
+            "Ты вообще не жлоб, бро — уважаю, с тобой приятно работать.",
+            "Редко таких щедрых встречаю. Не зря я с тобой тусуюсь."
+    };
+    private static final String[] TRAIT_BANTER_CHEATER = {
+            "Чё-то мне кажется, ты любишь короткие пути через консоль, ага?",
+            "С тобой выживать легко — главное, чтоб ты снова в `/gamemode` не заглядывал."
+    };
+    private static final String[] TRAIT_BANTER_ABUSIVE = {
+            "Честно, с твоими замашками я уже держу дистанцию, блять.",
+            "Поменьше быкуй — я вообще-то не груша для битья."
+    };
+    private static final String[] TRAIT_BANTER_RECKLESS = {
+            "Ты, конечно, каскадёр отбитый — я за тобой следить устаю.",
+            "Смотри под ноги, экстремал хуев, я тебя не вечно вытаскивать буду."
+    };
+    private static final String[] TRAIT_BANTER_RELIABLE = {
+            "Нормально мы с тобой сработались, реально как старая бригада.",
+            "С тобой дело делается, а не только языком треплется. Красава."
+    };
+
+    private static final String[] TRAIT_STRIKE_ABUSIVE = {
+            "Хуй тебе, а не работа! Ты вечно наглеешь — сначала научись уважать кореша.",
+            "Хватит меня пинать и гонять как раба. Извинись или корми — иначе сам всё делай!"
+    };
+
+    private static final String[] STRESS_BARK = {
+            "Щас не до болтовни! Тут пиздец рядом!",
+            "Тихо! Мобов дохуя, прикрой!",
+            "Потом поговорим, сперва выжить надо!",
+            "Не отвлекай, блять — смотри по сторонам!",
+            "Жопа горит! Дёргаем или бьёмся!"
+    };
+
+    private static final String[] RISK_FORECAST = {
+            "Шанс, что я вернусь целым: ~{chance}%, ну погнали.",
+            "Так, прогноз выживания — примерно {chance}%. Если чё, я всё на тебя свалю.",
+            "Оптимистично оцениваю шансы в {chance}%. Поехали, ёпта."
+    };
+
+    private static final String[] RPS_TAUNT_WIN = {
+            "Ха! Мой «{g}» в щепки разнёс твой «{p}»! Ну чё, реванш или зассал?",
+            "Снова я сверху — «{g}» бьёт «{p}»! Го ещё раунд, пока я разогрелся!",
+            "Без шансов: «{g}» > «{p}». Ты вообще умеешь в это играть? Давай реванш!"
+    };
+
+    private static final String[] ANOMALY_TELEPORT = {
+            "Стоп... ты сейчас какого хера телепортнулся?! Я аж охуел.",
+            "Опа, читерский скачок зафиксирован! Как ты туда за секунду попал?",
+            "Ебать, ты либо эндер-жемчугом кидаешься, либо снова консоль насилуешь."
+    };
+
+    private static final String[] ANOMALY_EMPTY_HAND = {
+            "Эй, у тебя только что в руке куча добра была — куда проебал?",
+            "Подозрительно пустые руки... либо сныкал, либо выронил в пылу."
+    };
+
+    private static final String[] ROUTINE_AFK = {
+            "Эй, живой там? Ты уже две минуты как статуя стоишь.",
+            "Ало, бро, уснул на клаве что ли? Я тут один скучаю.",
+            "О, режим памятника включил! Крипер подойдёт — не жалуйся."
+    };
+
+    private static final String[] ROUTINE_LOW_DURABILITY = {
+            "Бро, глянь на свой {item} — там всего {dur} прочности осталось, щас рассыпется!",
+            "Осторожнее, твой {item} уже на соплях ({dur} ед.). Не проеби в самый нужный момент."
+    };
+
+    private static final String[] ROUTINE_PHANTOMS = {
+            "Ты сколько не спал уже, зомби недобитый? Скоро фантомы с неба прилетят, ложись в кровать!",
+            "Бро, трое суток без сна — сейчас эта летающая хуйня нас жрать начнёт. Поспи!"
+    };
+
+    private static final String[] ASK_DIAMOND_COUNT = {
+            "Ой-ой, богач нашёлся... Ну и сколько у тебя алмазов-то, олигарх?",
+            "Да-да, верю (нет). Назови число — сколько алмазов реально есть?"
+    };
+
+    private static final String[] DIAMOND_COUNT_ZERO = {
+            "Ноль, блять?! А понтов-то было на целый замок! Нищеброд кубический.",
+            "Ахах, пусто! Нашёл миллионера из трущоб."
+    };
+
+    private static final String[] DIAMOND_COUNT_SMALL = {
+            "Целых {count}? Ну, на мотыгу хватит, конечно... Не густо, бро.",
+            "{count} шт. — это не богатство, это на чёрный день. Иди копай дальше!"
+    };
+
+    private static final String[] DIAMOND_COUNT_MEDIUM = {
+            "{count} алмазов! Опа, уже по-взрослому — гони долю на меч, не жмись.",
+            "Неплохо, {count} шт.! Справедливо будет и мне перепасть."
+    };
+
+    private static final String[] DIAMOND_COUNT_HUGE = {
+            "Ско-о-олько?! {count}?! Ну-ка, руки на стол, показывай `/gamemode`, читер ебучий!",
+            "Ебать, {count} алмазов... Либо ты вообще не спишь, либо консоль уже дымится!"
+    };
+
+    // =========================================================================
     // МЕТОДЫ ВЫДАЧИ ФРАЗ
     // =========================================================================
 
@@ -1670,6 +1772,85 @@ public class GregSpeech {
         return pick("rpsDraw", RPS_DRAW).replace("{m}", m);
     }
     public static String rpsReplayPrompt() { return pick("rpsRep", RPS_REPLAY); }
+    public static String rpsTauntWin(String p, String g) {
+        return pick("rpsTaunt", RPS_TAUNT_WIN).replace("{p}", p).replace("{g}", g);
+    }
+
+    public static String traitBanter(GregEntity.RelationshipTrait trait) {
+        return switch (trait) {
+            case GENEROUS -> pick("trBanGen", TRAIT_BANTER_GENEROUS);
+            case CHEATER -> pick("trBanCheat", TRAIT_BANTER_CHEATER);
+            case ABUSIVE -> pick("trBanAbus", TRAIT_BANTER_ABUSIVE);
+            case RECKLESS -> pick("trBanReck", TRAIT_BANTER_RECKLESS);
+            case RELIABLE -> pick("trBanRel", TRAIT_BANTER_RELIABLE);
+            default -> chatFreeBanter();
+        };
+    }
+
+    public static String traitRespect(GregEntity.RelationshipTrait trait) {
+        return switch (trait) {
+            case GENEROUS -> "Уважаю пиздец, бро — ты не жадный и всегда выручишь.";
+            case CHEATER -> "Уважать-то уважаю, но консоль свою убери от греха подальше.";
+            case ABUSIVE -> "После твоих приколов уважение на паузе. Поправь отношение сначала.";
+            case RECKLESS -> "Уважаю за смелость, конечно, но мозги иногда включай, камикадзе.";
+            case RELIABLE -> "Максимальный респект, братан! На тебя реально можно положиться.";
+            default -> chatRespect(GregDialogueEngine.MoodTier.NEUTRAL);
+        };
+    }
+
+    public static String traitCooler(GregEntity.RelationshipTrait trait) {
+        return switch (trait) {
+            case GENEROUS -> "Ты круче тем, что не жлобишься. Но по стилю всё равно я!";
+            case CHEATER -> "С консолью любой дурак крутой! Выруби читы — посмотрим.";
+            case ABUSIVE -> "Точно я — я хотя бы по своим не хуярю.";
+            case RECKLESS -> "Ты безумнее, а я умнее и живучее. Вот и вся математика.";
+            case RELIABLE -> "Оба красавцы, тут даже спорить не о чем!";
+            default -> chatWhoIsCooler(GregDialogueEngine.MoodTier.NEUTRAL);
+        };
+    }
+
+    public static String traitStrikeAbusive() { return pick("trStrikeAb", TRAIT_STRIKE_ABUSIVE); }
+    public static String stressBark() { return pick("stress", STRESS_BARK); }
+
+    public static String riskForecast(int survivalPercent) {
+        return pick("riskFc", RISK_FORECAST).replace("{chance}", String.valueOf(survivalPercent));
+    }
+
+    public static String anomalyTeleport() { return pick("anomTp", ANOMALY_TELEPORT); }
+    public static String anomalyEmptyHand() { return pick("anomHand", ANOMALY_EMPTY_HAND); }
+
+    public static String memoryPlaceReply(String label, int distBlocks, String directionRu) {
+        if (distBlocks <= 6) {
+            return label + " — прямо рядом с нами (" + distBlocks + " бл.).";
+        }
+        return label + " — примерно в " + distBlocks + " бл. " + directionRu + ".";
+    }
+
+    public static String memoryPlaceOtherDim(String label) {
+        return label + " осталось в другом измерении — отсюда не дойти.";
+    }
+
+    public static String memoryPlaceNone() {
+        return "Да хуй его знает, я пока ни одного важного места не запомнил.";
+    }
+
+    public static String ambientPoiReminder(String label, int distBlocks) {
+        return "Кстати, я всё ещё помню: " + label + " примерно в " + distBlocks + " бл. отсюда.";
+    }
+
+    public static String routineAfk() { return pick("rtAfk", ROUTINE_AFK); }
+    public static String routineLowDurability(String itemName, int remaining) {
+        return pick("rtDur", ROUTINE_LOW_DURABILITY)
+                .replace("{item}", itemName)
+                .replace("{dur}", String.valueOf(remaining));
+    }
+    public static String routinePhantoms() { return pick("rtPhant", ROUTINE_PHANTOMS); }
+
+    public static String askDiamondCount() { return pick("askDia", ASK_DIAMOND_COUNT); }
+    public static String diamondCountZero() { return pick("diaZero", DIAMOND_COUNT_ZERO); }
+    public static String diamondCountSmall(int count) { return pick("diaSmall", DIAMOND_COUNT_SMALL).replace("{count}", String.valueOf(count)); }
+    public static String diamondCountMedium(int count) { return pick("diaMed", DIAMOND_COUNT_MEDIUM).replace("{count}", String.valueOf(count)); }
+    public static String diamondCountHuge(int count) { return pick("diaHuge", DIAMOND_COUNT_HUGE).replace("{count}", String.valueOf(count)); }
 
     public static String help() {
         return "Теперь можно писать в чат прямо без слова «грег»! Команды: стой, иди, тп, охраняй, статус, статистика, это дом, домой, "
