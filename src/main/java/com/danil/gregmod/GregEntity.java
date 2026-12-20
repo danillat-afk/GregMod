@@ -1,0 +1,2894 @@
+package com.danil.gregmod;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.Container;
+import net.minecraft.world.Containers;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.goal.FloatGoal;
+import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
+import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
+import net.minecraft.world.entity.ai.goal.OpenDoorGoal;
+import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
+import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
+import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.FishingRodItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.level.storage.loot.BuiltInLootTables;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
+
+public class GregEntity extends PathfinderMob {
+
+    public enum Mode {
+        FOLLOW,
+        STAY,
+        GUARD,
+        GO_HOME,
+        CHOP_WOOD,
+        FISH,
+        DELIVERING
+    }
+
+    public enum DeliveryMode {
+        ASK,
+        TO_OWNER,
+        TO_CHEST,
+        KEEP
+    }
+
+    private enum NavStatus {
+        MOVING,
+        BLOCKED
+    }
+
+    private static final EquipmentSlot[] EQUIP_SLOT_MAP = {
+            EquipmentSlot.HEAD,
+            EquipmentSlot.CHEST,
+            EquipmentSlot.LEGS,
+            EquipmentSlot.FEET,
+            EquipmentSlot.MAINHAND,
+            EquipmentSlot.OFFHAND
+    };
+
+    private UUID ownerUuid;
+    private Mode mode = Mode.FOLLOW;
+    private DeliveryMode deliveryMode = DeliveryMode.ASK;
+    private DeliveryMode activeDeliveryTarget = DeliveryMode.TO_OWNER;
+    private BlockPos linkedChestPos = null;
+    private BlockPos homePos = null;
+    private ResourceLocation homeDimension = null;
+    private boolean awaitingDeliveryChoice = false;
+    private boolean syncingEquipment = false;
+    private boolean wasInCombat = false;
+
+    // Настроение Грега от -100 (злой/обижен) до +100 (в отличном духе)
+    private int mood = 20;
+
+    private final SimpleContainer equipment = new SimpleContainer(GregMenu.EQUIP_SLOTS) {
+        @Override
+        public boolean stillValid(Player player) {
+            return GregEntity.this.isAlive() && GregEntity.this.distanceToSqr(player) <= 64.0;
+        }
+    };
+
+    private final SimpleContainer inventory = new SimpleContainer(GregMenu.BACKPACK_SLOTS) {
+        @Override
+        public boolean stillValid(Player player) {
+            return GregEntity.this.isAlive() && GregEntity.this.distanceToSqr(player) <= 64.0;
+        }
+    };
+
+    // =========================================================================
+    // ЕДИНАЯ НАВИГАЦИЯ, ОБХОДЫ, АНТИ-ЗАСТРЕВАНИЕ И ЧЁРНЫЙ СПИСОК
+    // =========================================================================
+    private int repathCooldown = 0;
+    private int stuckTicks = 0;
+    private int noPathStrikes = 0;
+    private Vec3 lastTrackedPos = null;
+    private BlockPos activeDetourPos = null;
+    private final Deque<BlockPos> recentDetours = new ArrayDeque<>();
+    private int failedTargetsInRow = 0;
+    private boolean followBlockedNotified = false;
+    private int followBlockedTicks = 0;
+    private int followRetryCooldown = 0;
+    private final Map<BlockPos, Long> unreachableBlocks = new HashMap<>();
+
+    private static final int REPATH_INTERVAL = 20;
+    private static final int STUCK_CHECK_INTERVAL = 20;
+    private static final int MAX_STUCK_TICKS = 80;
+    private static final int MAX_NO_PATH_STRIKES = 4;
+    private static final int FOLLOW_BLOCKED_GRACE = 100;
+    private static final int MAX_FAILED_TARGETS = 4;
+    private static final long BLACKLIST_DURATION = 2400L;
+
+    // =========================================================================
+    // БОЙ, ЕДА, ИЗНОС, РЕАКЦИИ НА ВЛАДЕЛЬЦА И ОКРУЖЕНИЕ
+    // =========================================================================
+    private int creeperWarnCooldown = 0;
+    private int eatCooldown = 0;
+    private int eatNotifyCooldown = 0;
+    private int ambientCooldown = 900;
+    private int combatTalkCooldown = 0;
+    private int hurtTalkCooldown = 0;
+    private int friendlyFireCooldown = 0;
+    private int ownerHurtCooldown = 0;
+    private int ownerHungryCooldown = 0;
+    private int ownerSleepCooldown = 0;
+    private int gearCommentCooldown = 0;
+    private boolean lowDurabilityWarned = false;
+
+    private LivingEntity lastCombatTarget = null;
+    private boolean stateInitialized = false;
+    private float lastOwnerHealth = 20.0f;
+    private boolean lastOwnerAlive = true;
+    private boolean lastOwnerSleeping = false;
+    private boolean lastWasNight = false;
+    private boolean lastWasInCave = false;
+    private boolean lastWasNether = false;
+    private boolean lastWasEnd = false;
+    private int lastGearScore = 0;
+
+    // =========================================================================
+    // ДОБЫЧА ДЕРЕВА (FallingTree + расчистка листвы + защита построек)
+    // =========================================================================
+    private int woodTargetAmount = 0;
+    private int woodCollected = 0;
+    private BlockPos currentLogPos = null;
+    private BlockPos currentLeafPos = null;
+    private List<BlockPos> currentTreeLogs = new ArrayList<>();
+    private final Set<Item> taskCollectedItems = new HashSet<>();
+    private int chopProgress = 0;
+    private int chopDuration = 0;
+    private int leafProgress = 0;
+    private static final int LEAF_BREAK_DURATION = 8;
+    private static final int MIN_NATURAL_LEAVES = 4;
+    // =========================================================================
+    // ДИАЛОГОВАЯ ПАМЯТЬ, ОЧЕРЕДЬ ЗАДАЧ, ЗАБАСТОВКА И СТАТИСТИКА
+    // =========================================================================
+    private int chatSessionTicks = 0;
+    private GregDialogueEngine.PendingTopic pendingTopic = GregDialogueEngine.PendingTopic.NONE;
+    private final Deque<GregDialogueEngine.MemoryEvent> recentEvents = new ArrayDeque<>();
+    private static final int MAX_MEMORY_EVENTS = 5;
+    private static final long MEMORY_TTL_TICKS = 4800L;
+
+    private GregCommandParser.ParsedCommand queuedTask = null;
+    private int passiveMoodTicks = 0;
+    private int lastSafeFoodCount = -1;
+    private int askFoodCooldown = 0;
+    private int backpackWarnCooldown = 0;
+    private int poiCooldown = 0;
+    private int hazardCooldown = 0;
+
+    private int treesChoppedTotal = 0;
+    private int mobsKilledTotal = 0;
+    private int fishCaughtTotal = 0;
+    private int ownerHitsCount = 0;
+    private int gregDeathsCount = 0;
+    private int ownerDeathsSeen = 0;
+    private int ownerCheatsCount = 0;
+
+    private int cheatCommentCooldown = 0;
+    private int shoutCooldown = 0;
+    private int followArrivalCommentCooldown = 0;
+    private boolean wasFarInFollow = false;
+
+    private String lastChatKey = "";
+    private int repeatCount = 0;
+    private int repeatResetTicks = 0;
+
+    private int searchCooldown = 0;
+
+    // =========================================================================
+    // РЫБАЛКА
+    // =========================================================================
+    private int fishTargetAmount = 0;
+    private int fishCaught = 0;
+    private int fishActualFishCaught = 0;
+    private BlockPos fishingStandPos = null;
+    private BlockPos fishingWaterPos = null;
+    private boolean fishingLineCast = false;
+    private int fishingWaitTicks = 0;
+    private int fishingBiteTicks = 0;
+
+    private record FishingSpot(BlockPos standPos, BlockPos waterPos) {}
+
+    public GregEntity(EntityType<? extends PathfinderMob> type, Level level) {
+        super(type, level);
+        this.setCustomName(Component.literal("Грег"));
+        this.setCustomNameVisible(true);
+        this.setPersistenceRequired();
+
+        for (EquipmentSlot slot : EQUIP_SLOT_MAP) {
+            this.setDropChance(slot, 0.0f);
+        }
+
+        this.equipment.addListener(ignored -> {
+            if (!this.syncingEquipment) {
+                this.lowDurabilityWarned = false;
+                syncEquipmentToEntity();
+            }
+        });
+
+        if (this.getNavigation() instanceof GroundPathNavigation groundNav) {
+            groundNav.setCanOpenDoors(true);
+            groundNav.setCanPassDoors(true);
+        }
+    }
+
+    private void syncEquipmentToEntity() {
+        if (this.syncingEquipment) return;
+        this.syncingEquipment = true;
+        try {
+            for (int i = 0; i < EQUIP_SLOT_MAP.length; i++) {
+                this.setItemSlot(EQUIP_SLOT_MAP[i], this.equipment.getItem(i).copy());
+            }
+        } finally {
+            this.syncingEquipment = false;
+        }
+    }
+
+    private void syncEntityToEquipment() {
+        if (this.syncingEquipment) return;
+        this.syncingEquipment = true;
+        try {
+            for (int i = 0; i < EQUIP_SLOT_MAP.length; i++) {
+                this.equipment.setItem(i, this.getItemBySlot(EQUIP_SLOT_MAP[i]).copy());
+            }
+            this.equipment.setChanged();
+        } finally {
+            this.syncingEquipment = false;
+        }
+    }
+
+    private void chat(Player owner, String message) {
+        if (owner != null && message != null && !message.isEmpty()) {
+            owner.displayClientMessage(Component.literal("<Грег> " + message), false);
+        }
+    }
+
+    public void chatToOwner(Player owner, String message) {
+        chat(owner, message);
+    }
+
+    public void adjustMood(int delta) {
+        this.mood = Math.max(-100, Math.min(100, this.mood + delta));
+    }
+
+    public void setMood(int mood) {
+        this.mood = Math.max(-100, Math.min(100, mood));
+    }
+
+    public int getMood() {
+        return this.mood;
+    }
+
+    public boolean isOnStrike() {
+        return this.mood <= -50;
+    }
+
+    public void openChatSession(int ticks) {
+        this.chatSessionTicks = Math.max(this.chatSessionTicks, ticks);
+    }
+
+    public boolean isInChatSession() {
+        return this.chatSessionTicks > 0;
+    }
+
+    public GregDialogueEngine.PendingTopic getPendingTopic() {
+        return this.pendingTopic;
+    }
+
+    public void setPendingTopic(GregDialogueEngine.PendingTopic topic) {
+        this.pendingTopic = topic == null ? GregDialogueEngine.PendingTopic.NONE : topic;
+    }
+
+    public void recordEvent(GregDialogueEngine.EventType type, String detail) {
+        long now = this.level().getGameTime();
+        this.recentEvents.addLast(new GregDialogueEngine.MemoryEvent(type, detail == null ? "" : detail, now));
+        while (this.recentEvents.size() > MAX_MEMORY_EVENTS) {
+            this.recentEvents.removeFirst();
+        }
+    }
+
+    public GregDialogueEngine.MemoryEvent getLatestMemoryEvent() {
+        cleanupExpiredEvents();
+        return this.recentEvents.peekLast();
+    }
+
+    private void cleanupExpiredEvents() {
+        long now = this.level().getGameTime();
+        while (!this.recentEvents.isEmpty() && now - this.recentEvents.peekFirst().gameTime() > MEMORY_TTL_TICKS) {
+            this.recentEvents.removeFirst();
+        }
+    }
+
+    public void setQueuedTask(GregCommandParser.ParsedCommand task) {
+        this.queuedTask = task;
+    }
+
+    public void clearQueuedTask() {
+        this.queuedTask = null;
+    }
+
+    public boolean canAskForFood() { return this.askFoodCooldown <= 0; }
+    public void resetAskFoodCooldown() { this.askFoodCooldown = 2400; }
+    public boolean canWarnBackpackFull() { return this.backpackWarnCooldown <= 0; }
+    public void resetBackpackWarnCooldown() { this.backpackWarnCooldown = 2400; }
+    public boolean canCommentPoi() { return this.poiCooldown <= 0; }
+    public void resetPoiCooldown() { this.poiCooldown = 2400; }
+    public boolean canWarnHazard() { return this.hazardCooldown <= 0; }
+    public void resetHazardCooldown() { this.hazardCooldown = 900; }
+
+    public boolean canCommentCheat() { return this.cheatCommentCooldown <= 0; }
+    public void resetCheatCommentCooldown() { this.cheatCommentCooldown = 100; }
+    public void incrementOwnerCheatsCount() { this.ownerCheatsCount++; }
+    public boolean canCommentShout() { return this.shoutCooldown <= 0; }
+    public void resetShoutCooldown() { this.shoutCooldown = 200; }
+
+    public int trackChatRepeat(String key) {
+        if (key == null || key.isEmpty()) {
+            return 1;
+        }
+        if (this.repeatResetTicks > 0 && key.equals(this.lastChatKey)) {
+            this.repeatCount++;
+        } else {
+            this.lastChatKey = key;
+            this.repeatCount = 1;
+        }
+        this.repeatResetTicks = 600;
+        return this.repeatCount;
+    }
+
+    public boolean hasRecentEvent(GregDialogueEngine.EventType type) {
+        cleanupExpiredEvents();
+        for (GregDialogueEngine.MemoryEvent ev : this.recentEvents) {
+            if (ev.type() == type) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasValuablesInBackpack() {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty()) continue;
+            if (st.is(Items.DIAMOND) || st.is(Items.DIAMOND_BLOCK)
+                    || st.is(Items.EMERALD) || st.is(Items.EMERALD_BLOCK)
+                    || st.is(Items.GOLD_INGOT) || st.is(Items.GOLD_BLOCK)
+                    || st.is(Items.NETHERITE_INGOT)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void syncSafeFoodCount() {
+        this.lastSafeFoodCount = countSafeFoodItems();
+    }
+
+    public void onFishingAborted(Player owner) {
+        if (this.fishActualFishCaught == 0) {
+            recordEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY, "");
+            if (this.fishCaught > 0 && owner != null) {
+                chat(owner, GregSpeech.fishBadLuck());
+            }
+        }
+        this.fishTargetAmount = 0;
+        this.fishCaught = 0;
+        this.fishActualFishCaught = 0;
+    }
+
+    public int countOccupiedBackpackSlots() {
+        int count = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            if (!this.inventory.getItem(i).isEmpty()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public int countSafeFoodItems() {
+        int total = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (!stack.isEmpty() && stack.get(DataComponents.FOOD) != null && !isHarmfulFood(stack)) {
+                total += stack.getCount();
+            }
+        }
+        return total;
+    }
+
+    public boolean hasFishingRod() {
+        if (this.getMainHandItem().getItem() instanceof FishingRodItem) {
+            return true;
+        }
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (!stack.isEmpty() && stack.getItem() instanceof FishingRodItem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasHomeInCurrentDimension() {
+        return this.homePos != null
+                && (this.homeDimension == null || this.homeDimension.equals(this.level().dimension().location()));
+    }
+
+    public int getDistanceToHomeBlocks() {
+        if (this.homePos == null) return 0;
+        return (int) Math.round(Math.sqrt(this.blockPosition().distSqr(this.homePos)));
+    }
+
+    public String getStatsText() {
+        return GregSpeech.statsReport(
+                this.treesChoppedTotal,
+                this.mobsKilledTotal,
+                this.fishCaughtTotal,
+                this.ownerHitsCount,
+                this.gregDeathsCount,
+                this.ownerDeathsSeen,
+                this.ownerCheatsCount,
+                this.mood
+        );
+    }
+
+    public static AttributeSupplier.Builder createAttributes() {
+        return Mob.createMobAttributes()
+                .add(Attributes.MAX_HEALTH, 40.0)
+                .add(Attributes.MOVEMENT_SPEED, 0.32)
+                .add(Attributes.ATTACK_DAMAGE, 5.0)
+                .add(Attributes.FOLLOW_RANGE, 64.0);
+    }
+
+    @Override
+    protected void registerGoals() {
+        this.goalSelector.addGoal(0, new FloatGoal(this));
+        this.goalSelector.addGoal(1, new OpenDoorGoal(this, true));
+        this.goalSelector.addGoal(2, new MeleeAttackGoal(this, 1.25, true));
+        this.goalSelector.addGoal(3, new LookAtPlayerGoal(this, Player.class, 8.0f));
+        this.goalSelector.addGoal(4, new RandomLookAroundGoal(this));
+        this.targetSelector.addGoal(1, new HurtByTargetGoal(this));
+    }
+
+    @Override
+    public void setTarget(LivingEntity target) {
+        if (target != null) {
+            if (target instanceof Creeper) return;
+            if (this.ownerUuid != null && this.ownerUuid.equals(target.getUUID())) return;
+        }
+        LivingEntity previous = this.getTarget();
+        super.setTarget(target);
+
+        if (!this.level().isClientSide && target != null && target != previous && this.combatTalkCooldown <= 0) {
+            chat(this.getOwner(), GregSpeech.combatStart());
+            this.combatTalkCooldown = 260;
+        }
+    }
+
+    @Override
+    public boolean canAttack(LivingEntity target) {
+        if (target instanceof Creeper) return false;
+        if (this.ownerUuid != null && this.ownerUuid.equals(target.getUUID())) return false;
+        return super.canAttack(target);
+    }
+
+    @Override
+    public boolean doHurtTarget(Entity target) {
+        boolean hit = super.doHurtTarget(target);
+        if (hit && !this.level().isClientSide) {
+            damageMainHandTool(1, this.getOwner());
+        }
+        return hit;
+    }
+
+    @Override
+    public boolean hurt(DamageSource source, float amount) {
+        boolean damaged = super.hurt(source, amount);
+        if (damaged && !this.level().isClientSide) {
+            syncEntityToEquipment();
+
+            Player owner = this.getOwner();
+            Entity attacker = source.getEntity();
+            if (attacker != null && this.ownerUuid != null && this.ownerUuid.equals(attacker.getUUID())) {
+                adjustMood(-8);
+                this.ownerHitsCount++;
+                recordEvent(GregDialogueEngine.EventType.FRIENDLY_FIRE, "");
+                if (this.friendlyFireCooldown <= 0) {
+                    chat(owner, GregSpeech.hitByOwner());
+                    this.friendlyFireCooldown = 80;
+                }
+            } else if (this.isAlive() && this.hurtTalkCooldown <= 0 && amount >= 1.0f) {
+                chat(owner, GregSpeech.gregHurt());
+                this.hurtTalkCooldown = 180;
+            }
+        }
+        return damaged;
+    }
+
+    @Override
+    protected InteractionResult mobInteract(Player player, InteractionHand hand) {
+        if (!this.level().isClientSide && hand == InteractionHand.MAIN_HAND) {
+            if (this.ownerUuid == null || this.ownerUuid.equals(player.getUUID())) {
+                player.openMenu(new SimpleMenuProvider(
+                        (syncId, playerInv, p) -> new GregMenu(syncId, playerInv, this.equipment, this.inventory),
+                        Component.literal("Инвентарь Грега")
+                ));
+                return InteractionResult.CONSUME;
+            }
+        }
+        return InteractionResult.sidedSuccess(this.level().isClientSide);
+    }
+
+    @Override
+    public void die(DamageSource source) {
+        super.die(source);
+        if (!this.level().isClientSide) {
+            this.gregDeathsCount++;
+            chat(this.getOwner(), GregSpeech.gregDied());
+            Containers.dropContents(this.level(), this.blockPosition(), this.equipment);
+            Containers.dropContents(this.level(), this.blockPosition(), this.inventory);
+            this.spawnAtLocation(createReviveToken());
+        }
+    }
+
+    private ItemStack createReviveToken() {
+        ItemStack token = new ItemStack(Items.ECHO_SHARD, 1);
+        token.set(DataComponents.CUSTOM_NAME, Component.literal("Жетон Грега"));
+        token.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        token.set(DataComponents.LORE, new ItemLore(List.of(
+                Component.literal("ПКМ по земле — воскресить Грега"),
+                Component.literal("Сохраняет характер, дом и сундук")
+        )));
+
+        CompoundTag data = new CompoundTag();
+        data.putBoolean("GregReviveToken", true);
+        if (this.ownerUuid != null) {
+            data.putUUID("OwnerUUID", this.ownerUuid);
+        }
+        data.putString("GregDeliveryMode", this.deliveryMode.name());
+        data.putInt("GregMood", this.mood);
+        if (this.linkedChestPos != null) {
+            data.putInt("ChestX", this.linkedChestPos.getX());
+            data.putInt("ChestY", this.linkedChestPos.getY());
+            data.putInt("ChestZ", this.linkedChestPos.getZ());
+        }
+        if (this.homePos != null) {
+            data.putInt("HomeX", this.homePos.getX());
+            data.putInt("HomeY", this.homePos.getY());
+            data.putInt("HomeZ", this.homePos.getZ());
+            if (this.homeDimension != null) {
+                data.putString("HomeDim", this.homeDimension.toString());
+            }
+        }
+        data.putInt("StatTrees", this.treesChoppedTotal);
+        data.putInt("StatMobs", this.mobsKilledTotal);
+        data.putInt("StatFish", this.fishCaughtTotal);
+        data.putInt("StatOwnerHits", this.ownerHitsCount);
+        data.putInt("StatGregDeaths", this.gregDeathsCount);
+        data.putInt("StatOwnerDeaths", this.ownerDeathsSeen);
+        data.putInt("StatOwnerCheats", this.ownerCheatsCount);
+        token.set(DataComponents.CUSTOM_DATA, CustomData.of(data));
+        return token;
+    }
+
+    public void applyReviveData(CompoundTag data, Player reviver) {
+        this.setOwner(reviver);
+        if (data.contains("GregDeliveryMode")) {
+            try {
+                this.deliveryMode = DeliveryMode.valueOf(data.getString("GregDeliveryMode"));
+            } catch (IllegalArgumentException ignored) {
+                this.deliveryMode = DeliveryMode.ASK;
+            }
+        }
+        if (data.contains("GregMood")) {
+            this.mood = Math.max(-100, Math.min(100, data.getInt("GregMood")));
+        }
+        if (data.contains("ChestX") && data.contains("ChestY") && data.contains("ChestZ")) {
+            this.linkedChestPos = new BlockPos(data.getInt("ChestX"), data.getInt("ChestY"), data.getInt("ChestZ"));
+        }
+        if (data.contains("HomeX") && data.contains("HomeY") && data.contains("HomeZ")) {
+            this.homePos = new BlockPos(data.getInt("HomeX"), data.getInt("HomeY"), data.getInt("HomeZ"));
+            this.homeDimension = data.contains("HomeDim")
+                    ? ResourceLocation.tryParse(data.getString("HomeDim"))
+                    : null;
+        }
+        this.treesChoppedTotal = data.getInt("StatTrees");
+        this.mobsKilledTotal = data.getInt("StatMobs");
+        this.fishCaughtTotal = data.getInt("StatFish");
+        this.ownerHitsCount = data.getInt("StatOwnerHits");
+        this.gregDeathsCount = data.getInt("StatGregDeaths");
+        this.ownerDeathsSeen = data.getInt("StatOwnerDeaths");
+        this.ownerCheatsCount = data.getInt("StatOwnerCheats");
+        recordEvent(GregDialogueEngine.EventType.REVIVED, "");
+        this.mode = Mode.FOLLOW;
+    }
+
+    public void setOwner(Player player) {
+        this.ownerUuid = player.getUUID();
+    }
+
+    public UUID getOwnerUuid() {
+        return this.ownerUuid;
+    }
+
+    public Player getOwner() {
+        if (this.ownerUuid == null) return null;
+        return this.level().getPlayerByUUID(this.ownerUuid);
+    }
+
+    public void setMode(Mode mode) {
+        this.mode = mode;
+        this.awaitingDeliveryChoice = false;
+        this.followBlockedNotified = false;
+        this.followBlockedTicks = 0;
+        this.followRetryCooldown = 0;
+        resetNavigationState();
+        if (mode != Mode.CHOP_WOOD) {
+            clearCurrentChopTarget();
+        }
+        if (mode != Mode.FISH) {
+            clearFishingState();
+        }
+        if (mode == Mode.STAY) {
+            this.queuedTask = null;
+            this.getNavigation().stop();
+            this.setTarget(null);
+        }
+    }
+
+    public Mode getMode() {
+        return this.mode;
+    }
+
+    public DeliveryMode getDeliveryMode() {
+        return this.deliveryMode;
+    }
+
+    public void setDeliveryMode(DeliveryMode deliveryMode) {
+        this.deliveryMode = deliveryMode;
+    }
+
+    public BlockPos getLinkedChestPos() {
+        return this.linkedChestPos;
+    }
+
+    public void setLinkedChestPos(BlockPos pos) {
+        this.linkedChestPos = pos == null ? null : pos.immutable();
+    }
+
+    public BlockPos getHomePos() {
+        return this.homePos;
+    }
+
+    public BlockPos setHomeFromPlayer(Player player) {
+        BlockPos chosen = player.blockPosition();
+        if (!isStandableSpot(chosen) && isStandableSpot(chosen.below())) {
+            chosen = chosen.below();
+        }
+        this.homePos = chosen.immutable();
+        this.homeDimension = player.level().dimension().location();
+        return this.homePos;
+    }
+
+    public void commandGoHome(Player owner) {
+        if (this.homePos == null) {
+            chat(owner, GregSpeech.homeNotSet());
+            return;
+        }
+        if (this.homeDimension != null && !this.homeDimension.equals(this.level().dimension().location())) {
+            chat(owner, GregSpeech.homeWrongDimension());
+            return;
+        }
+        if (this.distanceToSqr(Vec3.atCenterOf(this.homePos)) <= 9.0) {
+            setMode(Mode.STAY);
+            chat(owner, GregSpeech.homeAlreadyThere());
+            return;
+        }
+        clearCurrentChopTarget();
+        clearFishingState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.setTarget(null);
+        this.mode = Mode.GO_HOME;
+        chat(owner, GregSpeech.homeGoing());
+    }
+
+    public boolean isAwaitingDeliveryChoice() {
+        return this.awaitingDeliveryChoice;
+    }
+
+    // =========================================================================
+    // ДИНАМИЧЕСКИЕ ОТВЕТЫ РАЗГОВОРНИКА (С ДАННЫМИ ИЗ МИРА)
+    // =========================================================================
+
+    public String getStatusText() {
+        String modeRu = switch (this.mode) {
+            case FOLLOW -> "тащусь за тобой";
+            case STAY -> "туплю на месте";
+            case GUARD -> "охраняю твою спину";
+            case GO_HOME -> "топаю домой";
+            case CHOP_WOOD -> "валю лес (" + this.woodCollected + "/" + this.woodTargetAmount + ")";
+            case FISH -> "рыбачу (" + this.fishCaught + "/" + this.fishTargetAmount + ")";
+            case DELIVERING -> "тащу лут";
+        };
+        String deliveryRu = switch (this.deliveryMode) {
+            case ASK -> "спрашивать";
+            case TO_OWNER -> "нести тебе";
+            case TO_CHEST -> (this.linkedChestPos != null ? "в сундук" : "в сундук (не задан)");
+            case KEEP -> "оставлять себе";
+        };
+        ItemStack held = this.getMainHandItem();
+        String toolRu;
+        if (held.isEmpty()) {
+            toolRu = "голые кулаки";
+        } else if (held.isDamageableItem()) {
+            int rem = held.getMaxDamage() - held.getDamageValue();
+            toolRu = held.getHoverName().getString() + " (" + rem + "/" + held.getMaxDamage() + ")";
+        } else {
+            toolRu = held.getHoverName().getString();
+        }
+        String homeRu = (this.homePos != null)
+                ? " | Дом: " + this.homePos.getX() + " " + this.homePos.getY() + " " + this.homePos.getZ()
+                : "";
+        return "HP: " + Math.round(this.getHealth()) + "/" + Math.round(this.getMaxHealth())
+                + " | Делаю: " + modeRu
+                + " | Доставка: " + deliveryRu
+                + " | В руке: " + toolRu
+                + homeRu;
+    }
+
+    public String replyHowAreYou() {
+        if (this.getHealth() <= this.getMaxHealth() * 0.4f) {
+            return "Хреново, бро — у меня всего " + Math.round(this.getHealth()) + " HP. Покорми меня, пока я ласты не склеил.";
+        }
+        if (this.mood <= -30) {
+            return "Так себе, честно. После твоих приколов настроение в жопе, но я ещё терплю.";
+        }
+        if (this.level().isThundering()) {
+            return "Мокну под грозой, зато жив-здоров. Молния пока мимо бьёт.";
+        }
+        if (this.level().isRaining()) {
+            return "Сыро, мокро, но терпимо. ХП полное (" + Math.round(this.getHealth()) + "), жить можно.";
+        }
+        if (this.getMainHandItem().isEmpty()) {
+            return "Нормально, только руки пустые. Подкинул бы хоть железный меч или топор, жлоб.";
+        }
+        if (this.mood >= 45) {
+            return "Охуенно, брат! Шмот при мне, здоровье в норме (" + Math.round(this.getHealth()) + " HP), готов разносить.";
+        }
+        return "Да ровно всё, босс. Бегаю за тобой, смотрю, чтоб ты в лаву не сиганул.";
+    }
+
+    public String replyWhereAreWe() {
+        BlockPos pos = this.blockPosition();
+        String coords = "X:" + pos.getX() + " Y:" + pos.getY() + " Z:" + pos.getZ();
+        String homeSuffix = "";
+        if (this.homePos != null) {
+            String homeCoords = "X:" + this.homePos.getX() + " Y:" + this.homePos.getY() + " Z:" + this.homePos.getZ();
+            if (this.homeDimension != null && !this.homeDimension.equals(this.level().dimension().location())) {
+                homeSuffix = " Дом (" + homeCoords + ") в другом измерении.";
+            } else {
+                int dist = (int) Math.round(Math.sqrt(pos.distSqr(this.homePos)));
+                homeSuffix = " До дома (" + homeCoords + ") примерно " + dist + " бл.";
+            }
+        }
+        if (this.level().dimension() == Level.NETHER) {
+            return "Мы в Незере, блять (" + coords + "). Горячо, воняет серой, и лучше тут не тупить." + homeSuffix;
+        }
+        if (this.level().dimension() == Level.END) {
+            return "Мы в Энде (" + coords + "). Смотри под ноги, а то в бездну улетишь." + homeSuffix;
+        }
+        String biomePath = this.level().getBiome(pos)
+                .unwrapKey()
+                .map(key -> key.location().getPath())
+                .orElse("unknown");
+        String biomeRu = GregSpeech.translateBiome(biomePath);
+        if (pos.getY() < 48 && !this.level().canSeeSky(pos)) {
+            return "Торчим под землёй, биом — " + biomeRu + " (" + coords + "). Темно и пахнет крипером." + homeSuffix;
+        }
+        return "Мы где-то тут: " + biomeRu + " (" + coords + "). Красиво, но могло быть и безопаснее." + homeSuffix;
+    }
+
+    public String replyWhatToDo() {
+        if (this.getHealth() <= this.getMaxHealth() * 0.5f) {
+            return "Для начала покорми меня, потом уже геройствовать пойдём.";
+        }
+        long dayTime = this.level().getDayTime() % 24000L;
+        if (dayTime >= 13000L && dayTime <= 23000L) {
+            return "Ночь на дворе — либо ложись спать, либо погнали мобов пиздить, мне оба варианта норм.";
+        }
+        if (this.getMainHandItem().isEmpty()) {
+            return "Дай мне нормальный топор или меч, а потом можно и лес валить, и в пещеры лезть.";
+        }
+        if (this.level().isRaining()) {
+            return "Дождь льёт — самое время навести порядок в сундуках или сходить в шахту.";
+        }
+        return "Погнали либо дерево рубить, либо искать пещеру с алмазами. Командуй, начальник!";
+    }
+
+    public String replyFood() {
+        if (hasSafeFoodInBackpack()) {
+            return "У меня в рюкзаке вообще-то есть перекус — открой меня по ПКМ и поделюсь, я не жадный.";
+        }
+        return "У меня самого в карманах ветер свистит! Иди корову поймай или хлеба напеки, шеф-повар.";
+    }
+
+    public String replyMood() {
+        if (this.mood >= 50) {
+            return "Настроение огонь! С таким корешом хоть на дракона.";
+        }
+        if (this.mood >= 10) {
+            return "Нормальное, рабочее. Пока не бесишь — я добрый.";
+        }
+        if (this.mood >= -30) {
+            return "Ну такое... Подбешиваешь немного, но терпимо.";
+        }
+        return "Хуёвое, если честно. Перестань меня обижать и дай нормальный шмот — подобрею.";
+    }
+
+    public boolean hasSafeFoodInBackpack() {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (!stack.isEmpty() && stack.get(DataComponents.FOOD) != null && !isHarmfulFood(stack)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void handleDeliveryChoice(Player owner, DeliveryMode choice) {
+        this.awaitingDeliveryChoice = false;
+        if (choice == DeliveryMode.KEEP) {
+            chat(owner, GregSpeech.modeKeep());
+            this.taskCollectedItems.clear();
+            if (!runQueuedTaskIfAny(owner)) {
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+        if (choice == DeliveryMode.TO_CHEST && this.linkedChestPos == null) {
+            chat(owner, GregSpeech.chestNotFound());
+            this.awaitingDeliveryChoice = true;
+            return;
+        }
+        startDelivery(owner, choice);
+    }
+
+    public void startChoppingWood(int amount) {
+        clearCurrentChopTarget();
+        clearFishingState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.failedTargetsInRow = 0;
+        this.woodTargetAmount = Math.max(1, amount);
+        this.woodCollected = 0;
+        this.taskCollectedItems.clear();
+        this.searchCooldown = 0;
+        this.mode = Mode.CHOP_WOOD;
+        this.setTarget(null);
+        if (this.getMainHandItem().isEmpty()) {
+            adjustMood(-4);
+            recordEvent(GregDialogueEngine.EventType.CHOPPED_BAREHAND, "");
+        }
+    }
+
+    public boolean startFishing(int amount) {
+        if (!ensureFishingRodEquipped()) {
+            return false;
+        }
+        clearCurrentChopTarget();
+        clearFishingState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.failedTargetsInRow = 0;
+        this.fishTargetAmount = Math.max(1, amount);
+        this.fishCaught = 0;
+        this.fishActualFishCaught = 0;
+        this.taskCollectedItems.clear();
+        this.searchCooldown = 0;
+        this.mode = Mode.FISH;
+        this.setTarget(null);
+        return true;
+    }
+
+    private void clearFishingState() {
+        this.fishingStandPos = null;
+        this.fishingWaterPos = null;
+        this.fishingLineCast = false;
+        this.fishingWaitTicks = 0;
+        this.fishingBiteTicks = 0;
+    }
+
+    private boolean ensureFishingRodEquipped() {
+        if (this.getMainHandItem().getItem() instanceof FishingRodItem) {
+            return true;
+        }
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack candidate = this.inventory.getItem(i);
+            if (!candidate.isEmpty() && candidate.getItem() instanceof FishingRodItem) {
+                ItemStack prevMain = this.equipment.getItem(4).copy();
+                ItemStack rodCopy = candidate.copy();
+                this.inventory.setItem(i, prevMain);
+                this.inventory.setChanged();
+                this.equipment.setItem(4, rodCopy);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void startDelivery(Player owner, DeliveryMode target) {
+        this.activeDeliveryTarget = target;
+        this.mode = Mode.DELIVERING;
+        resetNavigationState();
+        if (target == DeliveryMode.TO_CHEST) {
+            chat(owner, GregSpeech.deliverToChestStart());
+        } else {
+            chat(owner, GregSpeech.deliverToOwnerStart());
+        }
+    }
+
+    private void resetNavigationState() {
+        this.repathCooldown = 0;
+        this.stuckTicks = 0;
+        this.noPathStrikes = 0;
+        this.activeDetourPos = null;
+        this.recentDetours.clear();
+        this.lastTrackedPos = this.position();
+    }
+
+    private void clearBreakProgress() {
+        if (this.level() instanceof ServerLevel serverLevel) {
+            if (this.currentLogPos != null) {
+                serverLevel.destroyBlockProgress(this.getId(), this.currentLogPos, -1);
+            }
+            if (this.currentLeafPos != null) {
+                serverLevel.destroyBlockProgress(this.getId(), this.currentLeafPos, -1);
+            }
+        }
+        this.chopProgress = 0;
+        this.leafProgress = 0;
+        this.currentLeafPos = null;
+    }
+
+    private void clearCurrentChopTarget() {
+        clearBreakProgress();
+        this.currentLogPos = null;
+        this.currentTreeLogs.clear();
+        this.chopDuration = 0;
+    }
+
+    private void cleanupBlacklist() {
+        long now = this.level().getGameTime();
+        this.unreachableBlocks.entrySet().removeIf(entry -> entry.getValue() <= now);
+    }
+
+    private void blacklistBlock(BlockPos pos) {
+        long expireAt = this.level().getGameTime() + BLACKLIST_DURATION;
+        this.unreachableBlocks.put(pos.immutable(), expireAt);
+    }
+
+    private boolean isBlacklisted(BlockPos pos) {
+        Long expireAt = this.unreachableBlocks.get(pos);
+        return expireAt != null && expireAt > this.level().getGameTime();
+    }
+
+    private void rememberDetour(BlockPos pos) {
+        BlockPos imm = pos.immutable();
+        this.recentDetours.addLast(imm);
+        while (this.recentDetours.size() > 4) {
+            this.recentDetours.removeFirst();
+        }
+    }
+
+    private NavStatus navigateTowardTarget(BlockPos targetPos, int reachAccuracy, double speed) {
+        if (this.repathCooldown > 0) {
+            this.repathCooldown--;
+        }
+
+        if (this.lastTrackedPos == null) {
+            this.lastTrackedPos = this.position();
+        } else if (this.tickCount % STUCK_CHECK_INTERVAL == 0) {
+            double movedSq = this.position().distanceToSqr(this.lastTrackedPos);
+            this.lastTrackedPos = this.position();
+            if (movedSq < 0.09) {
+                this.stuckTicks += STUCK_CHECK_INTERVAL;
+                this.repathCooldown = 0;
+            } else {
+                this.stuckTicks = 0;
+                this.noPathStrikes = 0;
+            }
+        }
+
+        if (this.activeDetourPos != null) {
+            double detourDistSq = this.distanceToSqr(Vec3.atCenterOf(this.activeDetourPos));
+            if (detourDistSq < 4.0) {
+                this.activeDetourPos = null;
+                this.repathCooldown = 0;
+                this.stuckTicks = 0;
+            } else if (this.stuckTicks >= 40) {
+                rememberDetour(this.activeDetourPos);
+                this.activeDetourPos = null;
+                this.repathCooldown = 0;
+                this.noPathStrikes++;
+            }
+        }
+
+        if (this.stuckTicks >= MAX_STUCK_TICKS) {
+            this.stuckTicks = 0;
+            this.noPathStrikes++;
+            if (this.noPathStrikes >= MAX_NO_PATH_STRIKES) {
+                this.getNavigation().stop();
+                this.activeDetourPos = null;
+                return NavStatus.BLOCKED;
+            }
+        }
+
+        if (this.repathCooldown <= 0 || this.getNavigation().isDone()) {
+            Path direct = this.getNavigation().createPath(targetPos, reachAccuracy);
+            if (direct != null && direct.canReach()) {
+                this.activeDetourPos = null;
+                this.noPathStrikes = 0;
+                this.getNavigation().moveTo(direct, speed);
+                this.repathCooldown = REPATH_INTERVAL;
+                return NavStatus.MOVING;
+            }
+
+            Path detour = findDetourPathToward(targetPos);
+            if (detour != null) {
+                this.getNavigation().moveTo(detour, speed);
+                this.repathCooldown = REPATH_INTERVAL;
+                return NavStatus.MOVING;
+            }
+
+            this.getNavigation().stop();
+            this.activeDetourPos = null;
+            this.noPathStrikes++;
+            this.repathCooldown = REPATH_INTERVAL;
+            if (this.noPathStrikes >= MAX_NO_PATH_STRIKES) {
+                return NavStatus.BLOCKED;
+            }
+        }
+
+        return NavStatus.MOVING;
+    }
+
+    private Path findDetourPathToward(BlockPos targetPos) {
+        BlockPos origin = this.blockPosition();
+        double currentDistSq = origin.distSqr(targetPos);
+
+        Path closer = searchDetourCandidate(origin, targetPos, currentDistSq - 2.0);
+        if (closer != null) {
+            return closer;
+        }
+
+        return searchDetourCandidate(origin, targetPos, currentDistSq + 36.0);
+    }
+
+    private Path searchDetourCandidate(BlockPos origin, BlockPos targetPos, double maxAllowedDistSq) {
+        Path bestPath = null;
+        BlockPos bestTarget = null;
+        double bestScore = maxAllowedDistSq;
+
+        int[] radii = {5, 9, 14};
+        int[] dyOffsets = {0, 1, -1, 2, -2, 3, -3};
+
+        for (int r : radii) {
+            for (int angleIdx = 0; angleIdx < 12; angleIdx++) {
+                double angle = (Math.PI * 2.0 * angleIdx) / 12.0;
+                int dx = (int) Math.round(Math.cos(angle) * r);
+                int dz = (int) Math.round(Math.sin(angle) * r);
+
+                for (int dy : dyOffsets) {
+                    BlockPos candidate = origin.offset(dx, dy, dz);
+                    if (isBlacklisted(candidate) || isRecentDetour(candidate)) continue;
+                    if (!isStandableSpot(candidate)) continue;
+
+                    double distToTarget = candidate.distSqr(targetPos);
+                    if (distToTarget >= bestScore) continue;
+
+                    Path path = this.getNavigation().createPath(candidate, 0);
+                    if (path != null && path.canReach()) {
+                        bestScore = distToTarget;
+                        bestPath = path;
+                        bestTarget = candidate;
+                    }
+                }
+            }
+        }
+
+        if (bestPath != null && bestTarget != null) {
+            this.activeDetourPos = bestTarget.immutable();
+            rememberDetour(bestTarget);
+        }
+        return bestPath;
+    }
+
+    private boolean isRecentDetour(BlockPos pos) {
+        for (BlockPos prev : this.recentDetours) {
+            if (prev.distSqr(pos) < 6.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isStandableSpot(BlockPos pos) {
+        BlockState ground = this.level().getBlockState(pos.below());
+        BlockState feet = this.level().getBlockState(pos);
+        BlockState head = this.level().getBlockState(pos.above());
+        return ground.isSolid() && !feet.isSolid() && !head.isSolid();
+    }
+
+    // =========================================================================
+    // НАБЛЮДЕНИЕ ЗА ВЛАДЕЛЬЦЕМ, ШМОТОМ И ОКРУЖЕНИЕМ
+    // =========================================================================
+
+    private int computeGearScore() {
+        int score = 0;
+        for (int i = 0; i < GregMenu.EQUIP_SLOTS; i++) {
+            ItemStack stack = this.equipment.getItem(i);
+            if (stack.isEmpty()) continue;
+            String path = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+            if (path.contains("netherite")) score += 5;
+            else if (path.contains("diamond")) score += 4;
+            else if (path.contains("iron")) score += 3;
+            else if (path.contains("golden") || path.contains("chainmail")) score += 2;
+            else score += 1;
+        }
+        return score;
+    }
+
+    private void tickOwnerAndWorldReactions(Player owner, boolean inCombat) {
+        boolean isNightNow = (this.level().getDayTime() % 24000L) >= 13000L && (this.level().getDayTime() % 24000L) <= 23000L;
+        boolean inCaveNow = this.level().dimension() == Level.OVERWORLD
+                && this.blockPosition().getY() < 48
+                && !this.level().canSeeSky(this.blockPosition());
+        boolean inNetherNow = this.level().dimension() == Level.NETHER;
+        boolean inEndNow = this.level().dimension() == Level.END;
+
+        if (!this.stateInitialized) {
+            this.lastOwnerHealth = owner.getHealth();
+            this.lastOwnerAlive = owner.isAlive();
+            this.lastOwnerSleeping = owner.isSleeping();
+            this.lastWasNight = isNightNow;
+            this.lastWasInCave = inCaveNow;
+            this.lastWasNether = inNetherNow;
+            this.lastWasEnd = inEndNow;
+            this.lastGearScore = computeGearScore();
+            this.stateInitialized = true;
+            return;
+        }
+
+        // 1. Реакция на смерть и возрождение владельца
+        boolean ownerAliveNow = owner.isAlive();
+        if (this.lastOwnerAlive && !ownerAliveNow) {
+            this.ownerDeathsSeen++;
+            chat(owner, GregSpeech.ownerDied());
+        } else if (!this.lastOwnerAlive && ownerAliveNow) {
+            chat(owner, GregSpeech.ownerRespawned());
+        }
+        this.lastOwnerAlive = ownerAliveNow;
+
+        // 2. Реакция на урон по владельцу + авто-защита от обидчика
+        float ownerHpNow = owner.getHealth();
+        if (ownerAliveNow && ownerHpNow < this.lastOwnerHealth - 0.5f) {
+            // Если владельца кто-то ударил — вступаемся (кроме крипера!)
+            if ((this.mode == Mode.FOLLOW || this.mode == Mode.GUARD) && !inCombat) {
+                LivingEntity attacker = owner.getLastHurtByMob();
+                if (attacker != null && attacker.isAlive()
+                        && !(attacker instanceof Creeper)
+                        && !attacker.getUUID().equals(this.ownerUuid)
+                        && this.distanceToSqr(attacker) < 256.0) {
+                    this.setTarget(attacker);
+                }
+            }
+
+            if (owner.isOnFire()) {
+                recordEvent(GregDialogueEngine.EventType.OWNER_ON_FIRE, "");
+            } else if (ownerHpNow <= 6.0f) {
+                recordEvent(GregDialogueEngine.EventType.OWNER_NEAR_DEATH, "");
+            }
+
+            if (this.ownerHurtCooldown <= 0 && this.distanceToSqr(owner) < 625.0) {
+                if (owner.isOnFire()) {
+                    chat(owner, GregSpeech.ownerOnFire());
+                } else if (ownerHpNow <= 6.0f) {
+                    chat(owner, GregSpeech.ownerLowHp());
+                } else {
+                    chat(owner, GregSpeech.ownerHurt());
+                }
+                this.ownerHurtCooldown = 220;
+            }
+        }
+        this.lastOwnerHealth = ownerHpNow;
+
+        // 3. Реакция на сон владельца
+        boolean sleepingNow = owner.isSleeping();
+        if (!this.lastOwnerSleeping && sleepingNow && this.ownerSleepCooldown <= 0 && this.distanceToSqr(owner) < 400.0) {
+            chat(owner, GregSpeech.ownerSleeping());
+            this.ownerSleepCooldown = 600;
+        }
+        this.lastOwnerSleeping = sleepingNow;
+
+        // 4. Реакция на голод владельца (проверяем раз в 2 сек)
+        if (this.tickCount % 40 == 0 && ownerAliveNow && !owner.isCreative() && !owner.isSpectator()) {
+            if (owner.getFoodData().getFoodLevel() <= 6 && this.ownerHungryCooldown <= 0 && this.distanceToSqr(owner) < 400.0) {
+                chat(owner, GregSpeech.ownerHungry());
+                this.ownerHungryCooldown = 1800;
+            }
+        }
+
+        // 5. Реакция на обновление экипировки (проверяем раз в 2 сек, чтобы не спамил на каждый клик)
+        if (this.tickCount % 40 == 0) {
+            int currentScore = computeGearScore();
+            if (currentScore != this.lastGearScore) {
+                if (this.gearCommentCooldown <= 0) {
+                    if (currentScore >= this.lastGearScore + 3) {
+                        adjustMood(6);
+                        chat(owner, GregSpeech.gearUpgrade());
+                        this.gearCommentCooldown = 160;
+                    } else if (currentScore == 0 && this.lastGearScore >= 3) {
+                        adjustMood(-5);
+                        chat(owner, GregSpeech.gearStripped());
+                        this.gearCommentCooldown = 160;
+                    }
+                }
+                this.lastGearScore = currentScore;
+            }
+        }
+
+        // 6. Реакции на смену окружения / рассвет
+        if (this.tickCount % 40 == 0 && !inCombat && !this.awaitingDeliveryChoice) {
+            if (this.lastWasNight && !isNightNow && this.distanceToSqr(owner) < 625.0) {
+                chat(owner, GregSpeech.ambientDawn());
+                this.ambientCooldown = 1400;
+            } else if (!this.lastWasNether && inNetherNow) {
+                chat(owner, GregSpeech.ambientNether());
+                this.ambientCooldown = 1400;
+            } else if (!this.lastWasEnd && inEndNow) {
+                chat(owner, GregSpeech.ambientEnd());
+                this.ambientCooldown = 1400;
+            } else if (!this.lastWasInCave && inCaveNow && this.ambientCooldown < 400) {
+                chat(owner, GregSpeech.ambientCave());
+                this.ambientCooldown = 1600;
+            }
+            this.lastWasNight = isNightNow;
+            this.lastWasInCave = inCaveNow;
+            this.lastWasNether = inNetherNow;
+            this.lastWasEnd = inEndNow;
+        }
+    }
+
+    private void tickAmbientChatter(Player owner) {
+        if (this.ambientCooldown > 0) {
+            this.ambientCooldown--;
+            return;
+        }
+        if (this.awaitingDeliveryChoice || this.distanceToSqr(owner) > 400.0) {
+            return;
+        }
+
+        if (this.getHealth() <= this.getMaxHealth() * 0.4f) {
+            chat(owner, GregSpeech.ambientLowHp());
+            this.ambientCooldown = 1400;
+            return;
+        }
+
+        if (this.level().isThundering() && this.random.nextInt(2) == 0) {
+            chat(owner, GregSpeech.ambientThunder());
+            this.ambientCooldown = 2200;
+            return;
+        }
+
+        long dayTime = this.level().getDayTime() % 24000L;
+        if (dayTime >= 13000L && dayTime <= 23000L && this.random.nextInt(3) == 0) {
+            chat(owner, GregSpeech.ambientNight());
+            this.ambientCooldown = 2400;
+            return;
+        }
+
+        if (this.level().isRaining() && this.random.nextInt(3) == 0) {
+            chat(owner, GregSpeech.ambientRain());
+            this.ambientCooldown = 2400;
+            return;
+        }
+
+        if ((this.mode == Mode.STAY || this.mode == Mode.FOLLOW) && this.random.nextInt(2) == 0) {
+            if (this.random.nextFloat() < 0.35f && GregDialogueEngine.tryProactiveIdleOffer(this, owner)) {
+                this.ambientCooldown = 2200;
+                return;
+            }
+            chat(owner, GregSpeech.ambientIdle());
+            this.ambientCooldown = 2200;
+            return;
+        }
+
+        this.ambientCooldown = 700;
+    }
+
+    private boolean tickCreeperAvoidance(Player owner) {
+        if (this.creeperWarnCooldown > 0) {
+            this.creeperWarnCooldown--;
+        }
+
+        if (this.tickCount % 5 != 0) {
+            return false;
+        }
+
+        List<Creeper> creepers = this.level().getEntitiesOfClass(
+                Creeper.class,
+                this.getBoundingBox().inflate(6.0),
+                Creeper::isAlive
+        );
+        if (creepers.isEmpty()) return false;
+
+        Creeper danger = null;
+        double closestSq = Double.MAX_VALUE;
+        for (Creeper c : creepers) {
+            double d = this.distanceToSqr(c);
+            boolean swelling = c.getSwellDir() > 0 || c.isIgnited();
+            boolean tooClose = (this.mode != Mode.STAY) && d < 16.0;
+            if ((swelling || tooClose) && d < closestSq) {
+                closestSq = d;
+                danger = c;
+            }
+        }
+
+        if (danger == null) return false;
+
+        clearBreakProgress();
+        this.fishingLineCast = false;
+        this.fishingBiteTicks = 0;
+        if (this.getTarget() instanceof Creeper) {
+            this.setTarget(null);
+        }
+
+        Vec3 away = this.position().subtract(danger.position());
+        double horizLen = Math.hypot(away.x, away.z);
+        double dirX = horizLen > 0.01 ? away.x / horizLen : 1.0;
+        double dirZ = horizLen > 0.01 ? away.z / horizLen : 0.0;
+        double fleeX = this.getX() + dirX * 7.0;
+        double fleeZ = this.getZ() + dirZ * 7.0;
+        this.getNavigation().moveTo(fleeX, this.getY(), fleeZ, 1.35);
+
+        if (this.creeperWarnCooldown <= 0) {
+            recordEvent(GregDialogueEngine.EventType.CREEPER_SCARE, "");
+            chat(owner, GregSpeech.creeper());
+            this.creeperWarnCooldown = 200;
+        }
+        return true;
+    }
+
+    private void tickAutoEat(Player owner) {
+        if (this.eatCooldown > 0) {
+            this.eatCooldown--;
+            return;
+        }
+        if (this.eatNotifyCooldown > 0) {
+            this.eatNotifyCooldown--;
+        }
+
+        float missingHp = this.getMaxHealth() - this.getHealth();
+        if (missingHp < 4.0f) return;
+
+        int bestNormalSlot = -1;
+        float bestNormalHeal = 0.0f;
+        float bestNormalOverheal = Float.MAX_VALUE;
+        int largestSmallSlot = -1;
+        float largestSmallHeal = 0.0f;
+
+        int goldenAppleSlot = -1;
+        int enchantedAppleSlot = -1;
+
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (stack.isEmpty()) continue;
+
+            FoodProperties food = stack.get(DataComponents.FOOD);
+            if (food == null) continue;
+            if (isHarmfulFood(stack)) continue;
+
+            if (stack.is(Items.GOLDEN_APPLE)) {
+                if (goldenAppleSlot == -1) goldenAppleSlot = i;
+                continue;
+            }
+            if (stack.is(Items.ENCHANTED_GOLDEN_APPLE)) {
+                if (enchantedAppleSlot == -1) enchantedAppleSlot = i;
+                continue;
+            }
+
+            float heal = Math.max(2.0f, food.nutrition());
+            if (heal >= missingHp) {
+                float overheal = heal - missingHp;
+                if (overheal < bestNormalOverheal) {
+                    bestNormalOverheal = overheal;
+                    bestNormalSlot = i;
+                    bestNormalHeal = heal;
+                }
+            } else if (heal > largestSmallHeal) {
+                largestSmallHeal = heal;
+                largestSmallSlot = i;
+            }
+        }
+
+        int chosenSlot = -1;
+        float healAmount = 0.0f;
+
+        if (bestNormalSlot != -1) {
+            chosenSlot = bestNormalSlot;
+            healAmount = bestNormalHeal;
+        } else if (largestSmallSlot != -1) {
+            chosenSlot = largestSmallSlot;
+            healAmount = largestSmallHeal;
+        } else if (this.getHealth() <= this.getMaxHealth() * 0.35f) {
+            if (goldenAppleSlot != -1) {
+                chosenSlot = goldenAppleSlot;
+                healAmount = 12.0f;
+            } else if (enchantedAppleSlot != -1) {
+                chosenSlot = enchantedAppleSlot;
+                healAmount = 20.0f;
+            }
+        }
+
+        if (chosenSlot == -1) return;
+
+        ItemStack foodStack = this.inventory.getItem(chosenSlot);
+        Item returnItem = getFoodContainerRemainder(foodStack);
+
+        foodStack.shrink(1);
+        this.inventory.setChanged();
+
+        if (returnItem != null) {
+            addToBackpackOrDrop(new ItemStack(returnItem, 1));
+        }
+        syncSafeFoodCount();
+
+        this.heal(healAmount);
+        adjustMood(3);
+        this.playSound(SoundEvents.GENERIC_EAT, 1.0f, 1.0f);
+        this.swing(InteractionHand.OFF_HAND);
+        this.eatCooldown = 60;
+
+        if (this.eatNotifyCooldown <= 0) {
+            chat(owner, GregSpeech.eat(Math.round(this.getHealth()), Math.round(this.getMaxHealth())));
+            this.eatNotifyCooldown = 200;
+        }
+    }
+
+    private boolean isHarmfulFood(ItemStack stack) {
+        return stack.is(Items.ROTTEN_FLESH)
+                || stack.is(Items.SPIDER_EYE)
+                || stack.is(Items.PUFFERFISH)
+                || stack.is(Items.POISONOUS_POTATO)
+                || stack.is(Items.SUSPICIOUS_STEW)
+                || stack.is(Items.CHORUS_FRUIT);
+    }
+
+    private Item getFoodContainerRemainder(ItemStack stack) {
+        if (stack.is(Items.MUSHROOM_STEW) || stack.is(Items.BEETROOT_SOUP) || stack.is(Items.RABBIT_STEW)) {
+            return Items.BOWL;
+        }
+        if (stack.is(Items.HONEY_BOTTLE)) {
+            return Items.GLASS_BOTTLE;
+        }
+        return null;
+    }
+
+    private void addToBackpackOrDrop(ItemStack stack) {
+        ItemStack remainder = this.inventory.addItem(stack);
+        if (!remainder.isEmpty()) {
+            this.spawnAtLocation(remainder);
+        }
+        syncSafeFoodCount();
+    }
+
+    private void damageMainHandTool(int amount, Player owner) {
+        ItemStack held = this.getMainHandItem();
+        if (held.isEmpty() || !held.isDamageableItem() || amount <= 0) return;
+
+        String itemName = held.getHoverName().getString();
+        int beforeRemaining = held.getMaxDamage() - held.getDamageValue();
+
+        held.hurtAndBreak(amount, this, EquipmentSlot.MAINHAND);
+        syncEntityToEquipment();
+
+        ItemStack after = this.getMainHandItem();
+        if (after.isEmpty()) {
+            this.lowDurabilityWarned = false;
+            chat(owner, GregSpeech.toolBroken(itemName));
+            return;
+        }
+
+        int remaining = after.getMaxDamage() - after.getDamageValue();
+        int warnThreshold = Math.max(10, after.getMaxDamage() / 10);
+        if (remaining <= warnThreshold && (beforeRemaining > warnThreshold || !this.lowDurabilityWarned)) {
+            this.lowDurabilityWarned = true;
+            chat(owner, GregSpeech.toolLow(itemName, remaining));
+        }
+    }
+
+    // =========================================================================
+    // ОСНОВНОЙ ЦИКЛ (TICK)
+    // =========================================================================
+
+    @Override
+    public void tick() {
+        super.tick();
+        if (this.level().isClientSide) return;
+
+        if (this.combatTalkCooldown > 0) this.combatTalkCooldown--;
+        if (this.hurtTalkCooldown > 0) this.hurtTalkCooldown--;
+        if (this.friendlyFireCooldown > 0) this.friendlyFireCooldown--;
+        if (this.ownerHurtCooldown > 0) this.ownerHurtCooldown--;
+        if (this.ownerHungryCooldown > 0) this.ownerHungryCooldown--;
+        if (this.ownerSleepCooldown > 0) this.ownerSleepCooldown--;
+        if (this.gearCommentCooldown > 0) this.gearCommentCooldown--;
+        if (this.askFoodCooldown > 0) this.askFoodCooldown--;
+        if (this.backpackWarnCooldown > 0) this.backpackWarnCooldown--;
+        if (this.poiCooldown > 0) this.poiCooldown--;
+        if (this.hazardCooldown > 0) this.hazardCooldown--;
+        if (this.cheatCommentCooldown > 0) this.cheatCommentCooldown--;
+        if (this.shoutCooldown > 0) this.shoutCooldown--;
+        if (this.followArrivalCommentCooldown > 0) this.followArrivalCommentCooldown--;
+        if (this.repeatResetTicks > 0) {
+            this.repeatResetTicks--;
+            if (this.repeatResetTicks == 0) {
+                this.repeatCount = 0;
+                this.lastChatKey = "";
+            }
+        }
+
+        if (this.chatSessionTicks > 0) {
+            this.chatSessionTicks--;
+            if (this.chatSessionTicks == 0) {
+                this.pendingTopic = GregDialogueEngine.PendingTopic.NONE;
+            }
+        }
+
+        // Пассивное остывание обиды (+2 к настроению раз в минуту, пока mood < 0)
+        this.passiveMoodTicks++;
+        if (this.passiveMoodTicks >= 1200) {
+            this.passiveMoodTicks = 0;
+            if (this.mood < 0) {
+                adjustMood(2);
+            }
+        }
+
+        if (this.tickCount % 100 == 0 && !this.unreachableBlocks.isEmpty()) {
+            cleanupBlacklist();
+        }
+        if (this.tickCount % 100 == 0 && !this.recentEvents.isEmpty()) {
+            cleanupExpiredEvents();
+        }
+
+        Player owner = this.getOwner();
+        tickAutoEat(owner);
+
+        if (owner == null) return;
+
+        // Отслеживание подгона безопасной еды в рюкзак (раз в секунду)
+        if (this.tickCount % 20 == 0) {
+            int safeFoodNow = countSafeFoodItems();
+            if (this.lastSafeFoodCount >= 0 && safeFoodNow > this.lastSafeFoodCount) {
+                GregDialogueEngine.onReceivedFood(this, owner);
+            }
+            this.lastSafeFoodCount = safeFoodNow;
+        }
+
+        if (tickCreeperAvoidance(owner)) {
+            return;
+        }
+
+        LivingEntity currentTarget = this.getTarget();
+        if (currentTarget instanceof Creeper || (currentTarget != null && currentTarget.getUUID().equals(this.ownerUuid))) {
+            this.setTarget(null);
+            currentTarget = null;
+        }
+
+        // Проверяем, не добил ли Грег свою предыдущую цель
+        if (this.lastCombatTarget != null && (!this.lastCombatTarget.isAlive() || this.lastCombatTarget.isDeadOrDying())) {
+            this.mobsKilledTotal++;
+            recordEvent(GregDialogueEngine.EventType.MOB_KILLED, this.lastCombatTarget.getName().getString());
+            if (this.combatTalkCooldown <= 100) {
+                chat(owner, GregSpeech.mobKilled());
+                this.combatTalkCooldown = 220;
+            }
+            this.lastCombatTarget = null;
+        }
+
+        boolean inCombat = currentTarget != null && currentTarget.isAlive();
+        if (inCombat) {
+            this.lastCombatTarget = currentTarget;
+        }
+
+        // Наблюдаем за владельцем, шмотом и сменой окружения
+        tickOwnerAndWorldReactions(owner, inCombat);
+        GregDialogueEngine.tickSituationalChatter(this, owner, inCombat);
+
+        if (this.wasInCombat && !inCombat) {
+            resetNavigationState();
+        }
+        this.wasInCombat = inCombat;
+
+        if (this.mode == Mode.CHOP_WOOD) {
+            if (!inCombat) {
+                tickChopWood(owner);
+            } else {
+                clearBreakProgress();
+            }
+            return;
+        }
+
+        if (this.mode == Mode.FISH) {
+            if (!inCombat) {
+                tickFishing(owner);
+            } else {
+                this.fishingLineCast = false;
+                this.fishingBiteTicks = 0;
+            }
+            return;
+        }
+
+        if (this.mode == Mode.GO_HOME) {
+            if (!inCombat) {
+                tickGoHome(owner);
+            }
+            return;
+        }
+
+        if (this.mode == Mode.DELIVERING) {
+            if (!inCombat) {
+                tickDelivering(owner);
+            }
+            return;
+        }
+
+        if ((this.mode == Mode.GUARD || this.mode == Mode.FOLLOW) && !inCombat && this.tickCount % 10 == 0) {
+            double radius = (this.mode == Mode.GUARD) ? 14.0 : 8.0;
+            List<Monster> monsters = this.level().getEntitiesOfClass(
+                    Monster.class,
+                    this.getBoundingBox().inflate(radius),
+                    m -> m.isAlive() && !(m instanceof Creeper) && this.hasLineOfSight(m)
+            );
+            if (!monsters.isEmpty()) {
+                monsters.sort(Comparator.comparingDouble(this::distanceToSqr));
+                this.setTarget(monsters.get(0));
+                this.wasInCombat = true;
+                return;
+            }
+        }
+
+        if (inCombat) return;
+
+        tickAmbientChatter(owner);
+
+        if (this.mode == Mode.FOLLOW) {
+            tickFollow(owner);
+        }
+    }
+
+    private void tickFollow(Player owner) {
+        double distSq = this.distanceToSqr(owner);
+        if (distSq > 256.0) {
+            this.wasFarInFollow = true;
+        }
+        if (distSq < 20.25) {
+            this.getNavigation().stop();
+            this.followBlockedNotified = false;
+            this.followBlockedTicks = 0;
+            this.followRetryCooldown = 0;
+            if (this.wasFarInFollow) {
+                this.wasFarInFollow = false;
+                if (this.followArrivalCommentCooldown <= 0) {
+                    if (owner.isOnFire()) {
+                        chat(owner, GregSpeech.arriveAtPlayerFire());
+                        this.followArrivalCommentCooldown = 600;
+                    } else if (owner.getHealth() <= 6.0f) {
+                        chat(owner, GregSpeech.arriveAtPlayerLowHp());
+                        this.followArrivalCommentCooldown = 600;
+                    } else if (owner.blockPosition().getY() < 48 && !this.level().canSeeSky(owner.blockPosition())) {
+                        chat(owner, GregSpeech.arriveAtPlayerUnderground());
+                        this.followArrivalCommentCooldown = 600;
+                    }
+                }
+            }
+            resetNavigationState();
+            return;
+        }
+
+        if (distSq <= 64.0 && this.activeDetourPos == null && !this.getNavigation().isInProgress()) {
+            this.followBlockedTicks = 0;
+            return;
+        }
+
+        if (this.followRetryCooldown > 0) {
+            this.followRetryCooldown--;
+            return;
+        }
+
+        NavStatus status = navigateTowardTarget(owner.blockPosition(), 2, 1.15);
+        if (status == NavStatus.BLOCKED) {
+            this.followBlockedTicks += 40;
+            this.followRetryCooldown = 40;
+            if (!this.followBlockedNotified && this.followBlockedTicks >= FOLLOW_BLOCKED_GRACE) {
+                chat(owner, GregSpeech.followBlocked());
+                this.followBlockedNotified = true;
+            }
+        } else if (this.getNavigation().isInProgress()) {
+            this.followBlockedTicks = 0;
+            this.followBlockedNotified = false;
+        }
+    }
+
+    private void tickGoHome(Player owner) {
+        if (this.homePos == null || (this.homeDimension != null && !this.homeDimension.equals(this.level().dimension().location()))) {
+            this.mode = Mode.FOLLOW;
+            return;
+        }
+
+        if (this.distanceToSqr(Vec3.atCenterOf(this.homePos)) <= 9.0) {
+            this.getNavigation().stop();
+            resetNavigationState();
+            if (countOccupiedBackpackSlots() >= 18) {
+                chat(owner, GregSpeech.arriveHomeFull());
+            } else {
+                chat(owner, GregSpeech.homeArrived());
+            }
+            if (!runQueuedTaskIfAny(owner)) {
+                this.mode = Mode.STAY;
+            }
+            return;
+        }
+
+        NavStatus status = navigateTowardTarget(this.homePos, 2, 1.2);
+        if (status == NavStatus.BLOCKED) {
+            chat(owner, GregSpeech.homeBlocked());
+            this.mode = Mode.FOLLOW;
+        }
+    }
+
+    private void tickFishing(Player owner) {
+        if (this.searchCooldown > 0) this.searchCooldown--;
+
+        if (this.fishCaught >= this.fishTargetAmount) {
+            finishFishing(owner, GregSpeech.fishDone(this.fishCaught));
+            return;
+        }
+
+        if (!ensureFishingRodEquipped()) {
+            if (this.fishCaught > 0) {
+                finishFishing(owner, GregSpeech.fishRodBrokenPartial(this.fishCaught));
+            } else {
+                chat(owner, GregSpeech.fishNoRod());
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+
+        if (this.fishingStandPos == null
+                || this.fishingWaterPos == null
+                || !isValidFishableWater(this.fishingWaterPos)
+                || !isStandableSpot(this.fishingStandPos)) {
+            clearFishingState();
+            if (this.searchCooldown <= 0) {
+                FishingSpot spot = findFishingSpot(28);
+                if (spot == null) {
+                    if (this.fishCaught > 0) {
+                        finishFishing(owner, GregSpeech.fishPartial(this.fishCaught));
+                    } else if (this.failedTargetsInRow > 0) {
+                        chat(owner, GregSpeech.fishBlocked());
+                        this.mode = Mode.FOLLOW;
+                    } else {
+                        chat(owner, GregSpeech.fishNoWater());
+                        this.mode = Mode.FOLLOW;
+                    }
+                    return;
+                }
+                this.fishingStandPos = spot.standPos().immutable();
+                this.fishingWaterPos = spot.waterPos().immutable();
+                this.searchCooldown = 10;
+                resetNavigationState();
+            } else {
+                return;
+            }
+        }
+
+        double standDistSq = this.distanceToSqr(
+                this.fishingStandPos.getX() + 0.5,
+                this.fishingStandPos.getY(),
+                this.fishingStandPos.getZ() + 0.5
+        );
+        if (standDistSq > 2.25) {
+            this.fishingLineCast = false;
+            this.fishingBiteTicks = 0;
+            NavStatus status = navigateTowardTarget(this.fishingStandPos, 1, 1.15);
+            if (status == NavStatus.BLOCKED) {
+                blacklistBlock(this.fishingStandPos);
+                clearFishingState();
+                resetNavigationState();
+                this.failedTargetsInRow++;
+                this.searchCooldown = 5;
+                if (this.failedTargetsInRow >= MAX_FAILED_TARGETS) {
+                    if (this.fishCaught > 0) {
+                        finishFishing(owner, GregSpeech.fishPartial(this.fishCaught));
+                    } else {
+                        chat(owner, GregSpeech.fishBlocked());
+                        this.mode = Mode.FOLLOW;
+                    }
+                    this.failedTargetsInRow = 0;
+                }
+            }
+            return;
+        }
+
+        this.stuckTicks = 0;
+        this.noPathStrikes = 0;
+        this.failedTargetsInRow = 0;
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(
+                this.fishingWaterPos.getX() + 0.5,
+                this.fishingWaterPos.getY() + 0.85,
+                this.fishingWaterPos.getZ() + 0.5
+        );
+
+        if (this.level() instanceof ServerLevel serverLevel) {
+            double wx = this.fishingWaterPos.getX() + 0.5;
+            double wy = this.fishingWaterPos.getY() + 0.92;
+            double wz = this.fishingWaterPos.getZ() + 0.5;
+
+            if (!this.fishingLineCast) {
+                this.swing(InteractionHand.MAIN_HAND);
+                this.playSound(SoundEvents.FISHING_BOBBER_THROW, 0.5f, 0.4f / (this.random.nextFloat() * 0.4f + 0.8f));
+                ItemStack rod = this.getMainHandItem();
+                float lureSec = EnchantmentHelper.getFishingTimeReduction(serverLevel, rod, this);
+                int wait = 100 + this.random.nextInt(260) - Math.round(lureSec * 20.0f);
+                if (serverLevel.isRainingAt(this.fishingWaterPos.above())) {
+                    wait = Math.round(wait * 0.8f);
+                }
+                if (!serverLevel.canSeeSky(this.fishingWaterPos.above())) {
+                    wait = Math.round(wait * 1.5f);
+                }
+                this.fishingWaitTicks = Math.max(30, wait);
+                this.fishingBiteTicks = 0;
+                this.fishingLineCast = true;
+                serverLevel.sendParticles(ParticleTypes.SPLASH, wx, wy, wz, 4, 0.15, 0.05, 0.15, 0.02);
+                return;
+            }
+
+            if (this.fishingWaitTicks > 0) {
+                this.fishingWaitTicks--;
+                if (this.fishingWaitTicks % 15 == 0) {
+                    serverLevel.sendParticles(ParticleTypes.BUBBLE, wx, wy, wz, 1, 0.1, 0.02, 0.1, 0.01);
+                }
+                if (this.fishingWaitTicks <= 30 && this.fishingWaitTicks % 5 == 0) {
+                    serverLevel.sendParticles(ParticleTypes.FISHING, wx, wy, wz, 2, 0.25, 0.02, 0.25, 0.02);
+                }
+                if (this.fishingWaitTicks == 0) {
+                    this.fishingBiteTicks = 10;
+                    serverLevel.playSound(null, this.fishingWaterPos, SoundEvents.FISHING_BOBBER_SPLASH, this.getSoundSource(), 0.6f, 1.0f + (this.random.nextFloat() - this.random.nextFloat()) * 0.4f);
+                    serverLevel.sendParticles(ParticleTypes.SPLASH, wx, wy, wz, 10, 0.2, 0.1, 0.2, 0.05);
+                    serverLevel.sendParticles(ParticleTypes.BUBBLE, wx, wy, wz, 6, 0.2, 0.05, 0.2, 0.02);
+                }
+            } else if (this.fishingBiteTicks > 0) {
+                this.fishingBiteTicks--;
+                if (this.fishingBiteTicks == 0) {
+                    this.swing(InteractionHand.MAIN_HAND);
+                    this.playSound(SoundEvents.FISHING_BOBBER_RETRIEVE, 0.8f, 1.0f);
+                    ItemStack rod = this.getMainHandItem();
+                    int luckBonus = EnchantmentHelper.getFishingLuckBonus(serverLevel, rod, this);
+                    boolean openWater = isOpenWaterSpot(this.fishingWaterPos);
+                    float treasureChance = openWater ? Math.min(0.15f, 0.05f + 0.02f * luckBonus) : 0.0f;
+                    boolean isTreasureRoll = treasureChance > 0.0f && this.random.nextFloat() < treasureChance;
+
+                    LootParams lootParams = new LootParams.Builder(serverLevel)
+                            .withParameter(LootContextParams.ORIGIN, new Vec3(wx, wy, wz))
+                            .withParameter(LootContextParams.TOOL, rod)
+                            .withParameter(LootContextParams.THIS_ENTITY, this)
+                            .withLuck((float) luckBonus)
+                            .create(LootContextParamSets.FISHING);
+                    LootTable table = serverLevel.getServer().reloadableRegistries().getLootTable(
+                            isTreasureRoll ? BuiltInLootTables.FISHING_TREASURE : BuiltInLootTables.FISHING
+                    );
+                    List<ItemStack> drops = table.getRandomItems(lootParams);
+
+                    boolean inventoryFull = false;
+                    String treasureName = null;
+                    for (ItemStack drop : drops) {
+                        if (drop.isEmpty()) continue;
+                        if (isTreasureRoll && treasureName == null) {
+                            treasureName = drop.getHoverName().getString();
+                        }
+                        if (drop.is(Items.COD) || drop.is(Items.SALMON) || drop.is(Items.TROPICAL_FISH) || drop.is(Items.PUFFERFISH)) {
+                            this.fishActualFishCaught++;
+                        }
+                        this.taskCollectedItems.add(drop.getItem());
+                        ItemStack remainder = this.inventory.addItem(drop);
+                        if (!remainder.isEmpty()) {
+                            this.spawnAtLocation(remainder);
+                            inventoryFull = true;
+                        }
+                    }
+                    syncSafeFoodCount();
+
+                    this.fishCaught++;
+                    this.fishCaughtTotal++;
+                    damageMainHandTool(1, owner);
+                    if (treasureName != null) {
+                        adjustMood(5);
+                        recordEvent(GregDialogueEngine.EventType.CAUGHT_FISH, treasureName);
+                        chat(owner, GregSpeech.fishTreasure(treasureName));
+                    } else {
+                        recordEvent(GregDialogueEngine.EventType.CAUGHT_FISH, "");
+                    }
+                    this.fishingLineCast = false;
+
+                    if (inventoryFull) {
+                        finishFishing(owner, GregSpeech.fishInvFull(this.fishCaught));
+                    } else if (this.fishCaught >= this.fishTargetAmount) {
+                        String doneMsg;
+                        if (this.fishCaught > 0 && this.fishActualFishCaught == 0) {
+                            recordEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY, "");
+                            doneMsg = GregSpeech.fishBadLuck();
+                        } else if (this.fishCaught >= 10) {
+                            doneMsg = GregSpeech.fishBigCatch(this.fishCaught);
+                        } else {
+                            doneMsg = GregSpeech.fishDone(this.fishCaught);
+                        }
+                        finishFishing(owner, doneMsg);
+                    } else if (!(this.getMainHandItem().getItem() instanceof FishingRodItem) && !ensureFishingRodEquipped()) {
+                        finishFishing(owner, GregSpeech.fishRodBrokenPartial(this.fishCaught));
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean isValidFishableWater(BlockPos waterPos) {
+        if (!this.level().getFluidState(waterPos).is(FluidTags.WATER)) return false;
+        BlockPos above = waterPos.above();
+        if (this.level().getBlockState(above).isSolid() || this.level().getFluidState(above).is(FluidTags.WATER)) {
+            return false;
+        }
+        int adjacentWater = 0;
+        if (this.level().getFluidState(waterPos.north()).is(FluidTags.WATER)) adjacentWater++;
+        if (this.level().getFluidState(waterPos.south()).is(FluidTags.WATER)) adjacentWater++;
+        if (this.level().getFluidState(waterPos.east()).is(FluidTags.WATER)) adjacentWater++;
+        if (this.level().getFluidState(waterPos.west()).is(FluidTags.WATER)) adjacentWater++;
+        return adjacentWater >= 2;
+    }
+
+    private boolean isOpenWaterSpot(BlockPos waterPos) {
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                BlockPos p = waterPos.offset(dx, 0, dz);
+                if (!this.level().getFluidState(p).is(FluidTags.WATER)) return false;
+                if (!this.level().getFluidState(p.below()).is(FluidTags.WATER)) return false;
+            }
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                BlockPos above = waterPos.offset(dx, 1, dz);
+                if (this.level().getBlockState(above).isSolid() || this.level().getFluidState(above).is(FluidTags.WATER)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean hasClearCastLine(BlockPos standPos, BlockPos waterPos) {
+        Vec3 eye = new Vec3(standPos.getX() + 0.5, standPos.getY() + 1.6, standPos.getZ() + 0.5);
+        Vec3 target = new Vec3(waterPos.getX() + 0.5, waterPos.getY() + 0.9, waterPos.getZ() + 0.5);
+        BlockHitResult hit = this.level().clip(new ClipContext(
+                eye,
+                target,
+                ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE,
+                this
+        ));
+        return hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(waterPos);
+    }
+
+    private BlockPos findShoreForWater(BlockPos waterPos) {
+        BlockPos origin = this.blockPosition();
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                for (int dy = 0; dy <= 2; dy++) {
+                    BlockPos stand = waterPos.offset(dx, dy, dz);
+                    if (isBlacklisted(stand)) continue;
+                    if (!isStandableSpot(stand)) continue;
+                    if (this.level().getFluidState(stand).is(FluidTags.WATER)
+                            || this.level().getFluidState(stand.below()).is(FluidTags.WATER)) {
+                        continue;
+                    }
+                    if (!hasClearCastLine(stand, waterPos)) continue;
+                    double d = stand.distSqr(origin);
+                    if (d < bestDistSq) {
+                        bestDistSq = d;
+                        best = stand;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private FishingSpot findFishingSpot(int radius) {
+        BlockPos origin = this.blockPosition();
+        int nearRadius = Math.min(radius, 12);
+        FishingSpot best = scanFishingSpotPass(origin, nearRadius, -4, 4);
+        if (best != null) {
+            return best;
+        }
+        return scanFishingSpotPass(origin, radius, -5, 5);
+    }
+
+    private FishingSpot scanFishingSpotPass(BlockPos origin, int radius, int minDy, int maxDy) {
+        FishingSpot bestSpot = null;
+        double bestScore = Double.MAX_VALUE;
+
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = minDy; dy <= maxDy; dy++) {
+                    BlockPos pos = origin.offset(dx, dy, dz);
+                    if (!this.level().getFluidState(pos).is(FluidTags.WATER)) continue;
+
+                    // Быстрый отсев глубины океана: рядом (по горизонтали или чуть выше) должна быть не-вода (берег)
+                    boolean nearEdge = !this.level().getFluidState(pos.north()).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.south()).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.east()).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.west()).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.north(2)).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.south(2)).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.east(2)).is(FluidTags.WATER)
+                            || !this.level().getFluidState(pos.west(2)).is(FluidTags.WATER);
+                    if (!nearEdge) continue;
+
+                    if (!isValidFishableWater(pos)) continue;
+
+                    BlockPos shore = findShoreForWater(pos);
+                    if (shore == null) continue;
+
+                    double score = shore.distSqr(origin);
+                    if (isOpenWaterSpot(pos)) {
+                        score -= 25.0;
+                    }
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestSpot = new FishingSpot(shore, pos);
+                    }
+                }
+            }
+        }
+        return bestSpot;
+    }
+
+    private void tickDelivering(Player owner) {
+        if (this.activeDeliveryTarget == DeliveryMode.TO_CHEST) {
+            if (this.linkedChestPos == null) {
+                chat(owner, GregSpeech.chestNotFound());
+                this.mode = Mode.FOLLOW;
+                return;
+            }
+
+            Container chest = getContainerAt(this.linkedChestPos);
+            if (chest == null) {
+                chat(owner, GregSpeech.chestNotFound());
+                this.linkedChestPos = null;
+                this.mode = Mode.FOLLOW;
+                return;
+            }
+
+            double distSq = this.distanceToSqr(
+                    this.linkedChestPos.getX() + 0.5,
+                    this.linkedChestPos.getY() + 0.5,
+                    this.linkedChestPos.getZ() + 0.5
+            );
+            if (distSq > 12.25) {
+                NavStatus status = navigateTowardTarget(this.linkedChestPos, 2, 1.2);
+                if (status == NavStatus.BLOCKED) {
+                    chat(owner, GregSpeech.deliverBlockedChest());
+                    this.mode = Mode.FOLLOW;
+                }
+                return;
+            }
+
+            this.getNavigation().stop();
+            int left = transferLootToContainer(chest);
+            if (left > 0) {
+                chat(owner, GregSpeech.deliverToChestFull());
+            } else {
+                this.taskCollectedItems.clear();
+                chat(owner, GregSpeech.deliverToChestDone());
+            }
+            if (!runQueuedTaskIfAny(owner)) {
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+
+        double distSq = this.distanceToSqr(owner);
+        if (distSq > 12.25) {
+            NavStatus status = navigateTowardTarget(owner.blockPosition(), 2, 1.2);
+            if (status == NavStatus.BLOCKED) {
+                chat(owner, GregSpeech.deliverBlockedOwner());
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+
+        this.getNavigation().stop();
+        int left = transferLootToPlayer(owner);
+        if (left > 0) {
+            chat(owner, GregSpeech.deliverToOwnerFull());
+        } else {
+            this.taskCollectedItems.clear();
+            chat(owner, GregSpeech.deliverToOwnerDone());
+        }
+        if (!runQueuedTaskIfAny(owner)) {
+            this.mode = Mode.FOLLOW;
+        }
+    }
+
+    private void tickChopWood(Player owner) {
+        if (this.searchCooldown > 0) this.searchCooldown--;
+
+        if (this.woodCollected >= this.woodTargetAmount) {
+            finishChopping(owner, GregSpeech.chopDone(this.woodCollected));
+            return;
+        }
+
+        if (this.currentLogPos == null || !this.level().getBlockState(this.currentLogPos).is(BlockTags.LOGS)) {
+            clearCurrentChopTarget();
+            if (this.searchCooldown <= 0) {
+                BlockPos found = findNearestLog(40);
+                if (found == null) {
+                    if (this.woodCollected > 0) {
+                        finishChopping(owner, GregSpeech.chopPartial(this.woodCollected));
+                    } else if (this.failedTargetsInRow > 0) {
+                        chat(owner, GregSpeech.chopBlocked());
+                        this.mode = Mode.FOLLOW;
+                    } else {
+                        chat(owner, GregSpeech.chopNoTrees());
+                        this.mode = Mode.FOLLOW;
+                    }
+                    return;
+                }
+                this.currentLogPos = found;
+                this.currentTreeLogs = collectTreeLogs(found, 64);
+                this.chopProgress = 0;
+
+                BlockState logState = this.level().getBlockState(found);
+                ItemStack held = this.getMainHandItem();
+                float toolSpeed = held.isEmpty() ? 1.0f : Math.max(1.0f, held.getDestroySpeed(logState));
+                int ticksPerLog = Math.max(4, Math.round(14.0f / toolSpeed));
+                this.chopDuration = Math.min(200, Math.max(15, this.currentTreeLogs.size() * ticksPerLog));
+
+                this.searchCooldown = 10;
+                resetNavigationState();
+            } else {
+                return;
+            }
+        }
+
+        double distSq = this.distanceToSqr(
+                this.currentLogPos.getX() + 0.5,
+                this.currentLogPos.getY() + 0.5,
+                this.currentLogPos.getZ() + 0.5
+        );
+
+        if (distSq > 16.0) {
+            clearBreakProgress();
+            NavStatus status = navigateTowardTarget(this.currentLogPos, 2, 1.2);
+            if (status == NavStatus.BLOCKED) {
+                handleUnreachableTree(owner);
+            }
+            return;
+        }
+
+        BlockPos blockingPos = getBlockingBlock(this.currentLogPos);
+
+        if (blockingPos != null && this.currentTreeLogs.contains(blockingPos)) {
+            clearBreakProgress();
+            this.currentLogPos = blockingPos.immutable();
+            blockingPos = null;
+        }
+
+        if (blockingPos != null && this.level().getBlockState(blockingPos).is(BlockTags.LEAVES)) {
+            this.stuckTicks = 0;
+            this.noPathStrikes = 0;
+            if (this.currentLeafPos == null || !this.currentLeafPos.equals(blockingPos)) {
+                clearBreakProgress();
+                this.currentLeafPos = blockingPos;
+            }
+            tickBreakLeaf(this.currentLeafPos);
+            return;
+        }
+
+        if (blockingPos != null) {
+            clearBreakProgress();
+            NavStatus status = navigateTowardTarget(this.currentLogPos, 2, 1.2);
+            if (status == NavStatus.BLOCKED) {
+                handleUnreachableTree(owner);
+            }
+            return;
+        }
+
+        if (this.currentLeafPos != null && this.level() instanceof ServerLevel serverLevel) {
+            serverLevel.destroyBlockProgress(this.getId(), this.currentLeafPos, -1);
+            this.currentLeafPos = null;
+            this.leafProgress = 0;
+        }
+
+        this.stuckTicks = 0;
+        this.noPathStrikes = 0;
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(
+                this.currentLogPos.getX() + 0.5,
+                this.currentLogPos.getY() + 0.5,
+                this.currentLogPos.getZ() + 0.5
+        );
+
+        if (this.level() instanceof ServerLevel serverLevel) {
+            BlockState baseState = serverLevel.getBlockState(this.currentLogPos);
+            if (!baseState.is(BlockTags.LOGS)) {
+                clearCurrentChopTarget();
+                return;
+            }
+
+            if (this.chopProgress % 5 == 0) {
+                this.swing(InteractionHand.MAIN_HAND);
+                this.playSound(baseState.getSoundType().getHitSound(), 0.7f, 1.0f);
+            }
+
+            this.chopProgress++;
+            int stage = Math.min(9, (int) ((this.chopProgress / (float) this.chopDuration) * 10.0f));
+            serverLevel.destroyBlockProgress(this.getId(), this.currentLogPos, stage);
+
+            if (this.chopProgress >= this.chopDuration) {
+                serverLevel.destroyBlockProgress(this.getId(), this.currentLogPos, -1);
+                boolean inventoryFull = false;
+                int logsBrokenThisTree = 0;
+
+                for (BlockPos logPos : this.currentTreeLogs) {
+                    BlockState state = serverLevel.getBlockState(logPos);
+                    if (state.is(BlockTags.LOGS)) {
+                        Item logItem = state.getBlock().asItem();
+                        ItemStack logStack = new ItemStack(logItem, 1);
+                        serverLevel.destroyBlock(logPos, false, this);
+                        this.taskCollectedItems.add(logItem);
+                        ItemStack remainder = this.inventory.addItem(logStack);
+                        if (!remainder.isEmpty()) {
+                            this.spawnAtLocation(remainder);
+                            inventoryFull = true;
+                        }
+                        this.woodCollected++;
+                        logsBrokenThisTree++;
+                    }
+                }
+
+                if (logsBrokenThisTree > 0) {
+                    syncSafeFoodCount();
+                    this.treesChoppedTotal++;
+                    damageMainHandTool(logsBrokenThisTree, owner);
+                }
+
+                this.failedTargetsInRow = 0;
+                clearCurrentChopTarget();
+                resetNavigationState();
+                this.searchCooldown = 0;
+
+                if (inventoryFull) {
+                    finishChopping(owner, GregSpeech.chopInvFull(this.woodCollected));
+                }
+            }
+        }
+    }
+
+    private void handleUnreachableTree(Player owner) {
+        if (this.currentLogPos != null) {
+            blacklistBlock(this.currentLogPos);
+        }
+        clearCurrentChopTarget();
+        resetNavigationState();
+        this.failedTargetsInRow++;
+        this.searchCooldown = 5;
+
+        if (this.failedTargetsInRow >= MAX_FAILED_TARGETS) {
+            if (this.woodCollected > 0) {
+                finishChopping(owner, GregSpeech.chopPartial(this.woodCollected));
+            } else {
+                chat(owner, GregSpeech.chopBlocked());
+                this.mode = Mode.FOLLOW;
+            }
+            this.failedTargetsInRow = 0;
+        }
+    }
+
+    private void tickBreakLeaf(BlockPos leafPos) {
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(
+                leafPos.getX() + 0.5,
+                leafPos.getY() + 0.5,
+                leafPos.getZ() + 0.5
+        );
+
+        if (this.level() instanceof ServerLevel serverLevel) {
+            BlockState leafState = serverLevel.getBlockState(leafPos);
+            if (!leafState.is(BlockTags.LEAVES)) {
+                serverLevel.destroyBlockProgress(this.getId(), leafPos, -1);
+                this.currentLeafPos = null;
+                this.leafProgress = 0;
+                return;
+            }
+
+            if (this.leafProgress % 4 == 0) {
+                this.swing(InteractionHand.MAIN_HAND);
+                this.playSound(leafState.getSoundType().getHitSound(), 0.6f, 1.0f);
+            }
+
+            this.leafProgress++;
+            int stage = Math.min(9, (int) ((this.leafProgress / (float) LEAF_BREAK_DURATION) * 10.0f));
+            serverLevel.destroyBlockProgress(this.getId(), leafPos, stage);
+
+            if (this.leafProgress >= LEAF_BREAK_DURATION) {
+                serverLevel.destroyBlockProgress(this.getId(), leafPos, -1);
+                serverLevel.destroyBlock(leafPos, true, this);
+                this.currentLeafPos = null;
+                this.leafProgress = 0;
+            }
+        }
+    }
+
+    private BlockPos getBlockingBlock(BlockPos targetLog) {
+        Vec3 eyePos = this.getEyePosition();
+        Vec3 targetPos = Vec3.atCenterOf(targetLog);
+        BlockHitResult hit = this.level().clip(new ClipContext(
+                eyePos,
+                targetPos,
+                ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE,
+                this
+        ));
+        if (hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(targetLog)) {
+            return null;
+        }
+        return hit.getBlockPos();
+    }
+
+    private void finishChopping(Player owner, String message) {
+        clearCurrentChopTarget();
+        resetNavigationState();
+        this.woodTargetAmount = 0;
+        this.woodCollected = 0;
+        this.failedTargetsInRow = 0;
+        finishTaskWithDelivery(owner, message);
+    }
+
+    private void finishFishing(Player owner, String message) {
+        String finalMsg = message;
+        if (this.fishCaught > 0 && this.fishActualFishCaught == 0 && !hasRecentEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY)) {
+            recordEvent(GregDialogueEngine.EventType.FISH_JUNK_OR_EMPTY, "");
+            finalMsg = GregSpeech.fishBadLuck();
+        }
+        clearFishingState();
+        resetNavigationState();
+        this.fishTargetAmount = 0;
+        this.fishCaught = 0;
+        this.fishActualFishCaught = 0;
+        this.failedTargetsInRow = 0;
+        finishTaskWithDelivery(owner, finalMsg);
+    }
+
+    private void finishTaskWithDelivery(Player owner, String message) {
+        if (this.deliveryMode == DeliveryMode.KEEP) {
+            chat(owner, message + " " + GregSpeech.modeKeep());
+            this.taskCollectedItems.clear();
+            if (!runQueuedTaskIfAny(owner)) {
+                this.mode = Mode.FOLLOW;
+            }
+        } else if (this.deliveryMode == DeliveryMode.TO_CHEST && this.linkedChestPos != null) {
+            chat(owner, message);
+            startDelivery(owner, DeliveryMode.TO_CHEST);
+        } else if (this.deliveryMode == DeliveryMode.TO_OWNER) {
+            chat(owner, message);
+            startDelivery(owner, DeliveryMode.TO_OWNER);
+        } else {
+            this.awaitingDeliveryChoice = true;
+            this.mode = Mode.STAY;
+            this.getNavigation().stop();
+            chat(owner, message + " " + GregSpeech.askDelivery());
+        }
+    }
+
+    private boolean runQueuedTaskIfAny(Player owner) {
+        if (this.queuedTask == null) {
+            return false;
+        }
+        GregCommandParser.ParsedCommand next = this.queuedTask;
+        this.queuedTask = null;
+        GregDialogueEngine.MoodTier tier = GregDialogueEngine.fromMood(this.mood);
+
+        switch (next.action()) {
+            case GO_HOME -> {
+                commandGoHome(owner);
+                return true;
+            }
+            case FOLLOW -> {
+                this.mode = Mode.FOLLOW;
+                chat(owner, GregSpeech.follow(tier));
+                return true;
+            }
+            case STAY -> {
+                this.mode = Mode.STAY;
+                this.getNavigation().stop();
+                chat(owner, GregSpeech.stay(tier));
+                return true;
+            }
+            case GUARD -> {
+                this.mode = Mode.GUARD;
+                chat(owner, GregSpeech.guard(tier));
+                return true;
+            }
+            case TELEPORT -> {
+                this.teleportTo(owner.getX() + 2.0, owner.getY(), owner.getZ() + 2.0);
+                this.mode = Mode.FOLLOW;
+                chat(owner, GregSpeech.teleport());
+                return true;
+            }
+            case CHOP_WOOD -> {
+                boolean hasTool = !this.getMainHandItem().isEmpty();
+                startChoppingWood(next.amount());
+                chat(owner, GregSpeech.chopStart(next.amount(), hasTool, tier));
+                return true;
+            }
+            case FISH -> {
+                if (startFishing(next.amount())) {
+                    chat(owner, GregSpeech.fishStart(next.amount(), tier));
+                } else {
+                    chat(owner, GregSpeech.fishNoRod());
+                    this.mode = Mode.FOLLOW;
+                }
+                return true;
+            }
+            case DELIVERY_CHEST -> {
+                this.deliveryMode = DeliveryMode.TO_CHEST;
+                if (this.linkedChestPos != null) {
+                    startDelivery(owner, DeliveryMode.TO_CHEST);
+                } else {
+                    chat(owner, GregSpeech.chestNotFound());
+                    this.mode = Mode.FOLLOW;
+                }
+                return true;
+            }
+            case DELIVERY_OWNER -> {
+                this.deliveryMode = DeliveryMode.TO_OWNER;
+                startDelivery(owner, DeliveryMode.TO_OWNER);
+                return true;
+            }
+            case DELIVERY_KEEP -> {
+                this.deliveryMode = DeliveryMode.KEEP;
+                this.mode = Mode.FOLLOW;
+                chat(owner, GregSpeech.modeKeep());
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    // =========================================================================
+    // СДАЧА ТОЛЬКО ДОБЫТОГО ЛУТА
+    // =========================================================================
+
+    private boolean shouldDeliverStack(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        if (!this.taskCollectedItems.isEmpty()) {
+            return this.taskCollectedItems.contains(stack.getItem());
+        }
+        return !isPersonalGearOrFood(stack);
+    }
+
+    private boolean isPersonalGearOrFood(ItemStack stack) {
+        return stack.has(DataComponents.FOOD)
+                || stack.isDamageableItem()
+                || stack.is(Items.TORCH)
+                || stack.is(Items.SOUL_TORCH);
+    }
+
+    private Container getContainerAt(BlockPos pos) {
+        BlockState state = this.level().getBlockState(pos);
+        if (state.getBlock() instanceof ChestBlock chestBlock) {
+            return ChestBlock.getContainer(chestBlock, state, this.level(), pos, true);
+        }
+        BlockEntity be = this.level().getBlockEntity(pos);
+        if (be instanceof Container container) {
+            return container;
+        }
+        return null;
+    }
+
+    private int transferLootToContainer(Container target) {
+        int remainingStacks = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (!shouldDeliverStack(stack)) continue;
+
+            ItemStack leftover = insertIntoContainer(target, stack.copy());
+            this.inventory.setItem(i, leftover);
+            if (!leftover.isEmpty()) {
+                remainingStacks++;
+            }
+        }
+        target.setChanged();
+        this.inventory.setChanged();
+        return remainingStacks;
+    }
+
+    private ItemStack insertIntoContainer(Container target, ItemStack stack) {
+        int size = target.getContainerSize();
+        for (int i = 0; i < size && !stack.isEmpty(); i++) {
+            ItemStack slot = target.getItem(i);
+            if (!slot.isEmpty() && ItemStack.isSameItemSameComponents(slot, stack)) {
+                int space = Math.min(target.getMaxStackSize(), slot.getMaxStackSize()) - slot.getCount();
+                if (space > 0) {
+                    int moved = Math.min(space, stack.getCount());
+                    slot.grow(moved);
+                    stack.shrink(moved);
+                }
+            }
+        }
+        for (int i = 0; i < size && !stack.isEmpty(); i++) {
+            if (target.getItem(i).isEmpty() && target.canPlaceItem(i, stack)) {
+                int moved = Math.min(target.getMaxStackSize(), stack.getCount());
+                target.setItem(i, stack.split(moved));
+            }
+        }
+        return stack;
+    }
+
+    private int transferLootToPlayer(Player player) {
+        int remainingStacks = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack stack = this.inventory.getItem(i);
+            if (!shouldDeliverStack(stack)) continue;
+
+            ItemStack copy = stack.copy();
+            player.getInventory().add(copy);
+            this.inventory.setItem(i, copy);
+            if (!copy.isEmpty()) {
+                remainingStacks++;
+            }
+        }
+        this.inventory.setChanged();
+        return remainingStacks;
+    }
+
+    // =========================================================================
+    // ПОИСК НАСТОЯЩИХ ДЕРЕВЬЕВ
+    // =========================================================================
+
+    private List<BlockPos> collectTreeLogs(BlockPos startPos, int maxLogs) {
+        List<BlockPos> result = new ArrayList<>();
+        Set<BlockPos> visited = new HashSet<>();
+        Queue<BlockPos> queue = new ArrayDeque<>();
+
+        queue.add(startPos);
+        visited.add(startPos);
+
+        while (!queue.isEmpty() && result.size() < maxLogs) {
+            BlockPos pos = queue.poll();
+            if (!this.level().getBlockState(pos).is(BlockTags.LOGS)) {
+                continue;
+            }
+            result.add(pos);
+
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos next = pos.offset(dx, dy, dz);
+                        if (!visited.contains(next) && this.level().getBlockState(next).is(BlockTags.LOGS)) {
+                            visited.add(next);
+                            queue.add(next);
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private boolean isNaturalTree(List<BlockPos> logs) {
+        if (logs.isEmpty()) return false;
+
+        Set<BlockPos> countedLeaves = new HashSet<>();
+        for (BlockPos logPos : logs) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos neighbor = logPos.offset(dx, dy, dz);
+                        if (countedLeaves.contains(neighbor)) continue;
+
+                        BlockState state = this.level().getBlockState(neighbor);
+                        if (state.is(BlockTags.LEAVES)) {
+                            boolean isPersistent = state.hasProperty(LeavesBlock.PERSISTENT)
+                                    && state.getValue(LeavesBlock.PERSISTENT);
+                            if (!isPersistent) {
+                                countedLeaves.add(neighbor);
+                                if (countedLeaves.size() >= MIN_NATURAL_LEAVES) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private BlockPos findNearestLog(int radius) {
+        BlockPos origin = this.blockPosition();
+        BlockPos bestPos = null;
+        double bestDistSq = Double.MAX_VALUE;
+
+        int nearRadius = Math.min(radius, 12);
+        for (int dx = -nearRadius; dx <= nearRadius; dx++) {
+            for (int dz = -nearRadius; dz <= nearRadius; dz++) {
+                for (int dy = -4; dy <= 12; dy++) {
+                    BlockPos pos = origin.offset(dx, dy, dz);
+                    if (isBlacklisted(pos)) continue;
+                    if (this.level().getBlockState(pos).is(BlockTags.LOGS)) {
+                        BlockPos bottom = getTrunkBottom(pos);
+                        if (isBlacklisted(bottom)) continue;
+                        double d = bottom.distSqr(origin);
+                        if (d < bestDistSq) {
+                            List<BlockPos> candidateLogs = collectTreeLogs(bottom, 64);
+                            if (isNaturalTree(candidateLogs)) {
+                                bestDistSq = d;
+                                bestPos = bottom;
+                            } else {
+                                blacklistBlock(bottom);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestPos == null) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    for (int dy = -6; dy <= 12; dy++) {
+                        BlockPos pos = origin.offset(dx, dy, dz);
+                        if (isBlacklisted(pos)) continue;
+                        if (this.level().getBlockState(pos).is(BlockTags.LOGS)) {
+                            BlockPos bottom = getTrunkBottom(pos);
+                            if (isBlacklisted(bottom)) continue;
+                            double d = bottom.distSqr(origin);
+                            if (d < bestDistSq) {
+                                List<BlockPos> candidateLogs = collectTreeLogs(bottom, 64);
+                                if (isNaturalTree(candidateLogs)) {
+                                    bestDistSq = d;
+                                    bestPos = bottom;
+                                } else {
+                                    blacklistBlock(bottom);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return bestPos;
+    }
+
+    private BlockPos getTrunkBottom(BlockPos logPos) {
+        BlockPos bottom = logPos;
+        while (this.level().getBlockState(bottom.below()).is(BlockTags.LOGS)) {
+            bottom = bottom.below();
+        }
+        return bottom;
+    }
+
+    // =========================================================================
+    // СОХРАНЕНИЕ NBT С ТОЧНЫМИ ИНДЕКСАМИ СЛОТОВ И НАСТРОЕНИЕМ
+    // =========================================================================
+
+    private ListTag saveContainerWithSlots(SimpleContainer container) {
+        ListTag list = new ListTag();
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (!stack.isEmpty()) {
+                CompoundTag itemTag = new CompoundTag();
+                itemTag.putByte("Slot", (byte) i);
+                list.add(stack.save(this.registryAccess(), itemTag));
+            }
+        }
+        return list;
+    }
+
+    private void loadContainerWithSlots(SimpleContainer container, ListTag list, boolean fallbackToBackpack) {
+        container.clearContent();
+        for (int i = 0; i < list.size(); i++) {
+            CompoundTag itemTag = list.getCompound(i);
+            ItemStack stack = ItemStack.parse(this.registryAccess(), itemTag).orElse(ItemStack.EMPTY);
+            if (stack.isEmpty()) continue;
+
+            if (itemTag.contains("Slot", Tag.TAG_ANY_NUMERIC)) {
+                int slot = itemTag.getByte("Slot") & 255;
+                if (slot < container.getContainerSize()) {
+                    container.setItem(slot, stack);
+                }
+            } else if (fallbackToBackpack) {
+                this.inventory.addItem(stack);
+            } else {
+                container.addItem(stack);
+            }
+        }
+    }
+
+    @Override
+    public boolean removeWhenFarAway(double distanceToClosestPlayer) {
+        return false;
+    }
+
+    @Override
+    public void addAdditionalSaveData(CompoundTag tag) {
+        super.addAdditionalSaveData(tag);
+        if (this.ownerUuid != null) {
+            tag.putUUID("OwnerUUID", this.ownerUuid);
+        }
+        tag.putString("GregMode", this.mode.name());
+        tag.putString("GregDeliveryMode", this.deliveryMode.name());
+        tag.putInt("GregMood", this.mood);
+        if (this.linkedChestPos != null) {
+            tag.putInt("ChestX", this.linkedChestPos.getX());
+            tag.putInt("ChestY", this.linkedChestPos.getY());
+            tag.putInt("ChestZ", this.linkedChestPos.getZ());
+        }
+        if (this.homePos != null) {
+            tag.putInt("HomeX", this.homePos.getX());
+            tag.putInt("HomeY", this.homePos.getY());
+            tag.putInt("HomeZ", this.homePos.getZ());
+            if (this.homeDimension != null) {
+                tag.putString("HomeDim", this.homeDimension.toString());
+            }
+        }
+        tag.putInt("StatTrees", this.treesChoppedTotal);
+        tag.putInt("StatMobs", this.mobsKilledTotal);
+        tag.putInt("StatFish", this.fishCaughtTotal);
+        tag.putInt("StatOwnerHits", this.ownerHitsCount);
+        tag.putInt("StatGregDeaths", this.gregDeathsCount);
+        tag.putInt("StatOwnerDeaths", this.ownerDeathsSeen);
+        tag.putInt("StatOwnerCheats", this.ownerCheatsCount);
+        tag.put("GregEquipment", saveContainerWithSlots(this.equipment));
+        tag.put("GregInventory", saveContainerWithSlots(this.inventory));
+    }
+
+    @Override
+    public void readAdditionalSaveData(CompoundTag tag) {
+        super.readAdditionalSaveData(tag);
+        if (tag.hasUUID("OwnerUUID")) {
+            this.ownerUuid = tag.getUUID("OwnerUUID");
+        }
+        if (tag.contains("GregMode")) {
+            try {
+                Mode loaded = Mode.valueOf(tag.getString("GregMode"));
+                this.mode = (loaded == Mode.CHOP_WOOD || loaded == Mode.DELIVERING || loaded == Mode.FISH || loaded == Mode.GO_HOME)
+                        ? Mode.FOLLOW
+                        : loaded;
+            } catch (IllegalArgumentException ignored) {
+                this.mode = Mode.FOLLOW;
+            }
+        }
+        if (tag.contains("GregDeliveryMode")) {
+            try {
+                this.deliveryMode = DeliveryMode.valueOf(tag.getString("GregDeliveryMode"));
+            } catch (IllegalArgumentException ignored) {
+                this.deliveryMode = DeliveryMode.ASK;
+            }
+        }
+        if (tag.contains("GregMood")) {
+            this.mood = Math.max(-100, Math.min(100, tag.getInt("GregMood")));
+        }
+        if (tag.contains("ChestX") && tag.contains("ChestY") && tag.contains("ChestZ")) {
+            this.linkedChestPos = new BlockPos(tag.getInt("ChestX"), tag.getInt("ChestY"), tag.getInt("ChestZ"));
+        }
+        if (tag.contains("HomeX") && tag.contains("HomeY") && tag.contains("HomeZ")) {
+            this.homePos = new BlockPos(tag.getInt("HomeX"), tag.getInt("HomeY"), tag.getInt("HomeZ"));
+            this.homeDimension = tag.contains("HomeDim")
+                    ? ResourceLocation.tryParse(tag.getString("HomeDim"))
+                    : null;
+        }
+        this.treesChoppedTotal = tag.getInt("StatTrees");
+        this.mobsKilledTotal = tag.getInt("StatMobs");
+        this.fishCaughtTotal = tag.getInt("StatFish");
+        this.ownerHitsCount = tag.getInt("StatOwnerHits");
+        this.gregDeathsCount = tag.getInt("StatGregDeaths");
+        this.ownerDeathsSeen = tag.getInt("StatOwnerDeaths");
+        this.ownerCheatsCount = tag.getInt("StatOwnerCheats");
+        if (tag.contains("GregInventory", Tag.TAG_LIST)) {
+            loadContainerWithSlots(this.inventory, tag.getList("GregInventory", Tag.TAG_COMPOUND), false);
+            syncSafeFoodCount();
+        }
+        if (tag.contains("GregEquipment", Tag.TAG_LIST)) {
+            this.syncingEquipment = true;
+            try {
+                loadContainerWithSlots(this.equipment, tag.getList("GregEquipment", Tag.TAG_COMPOUND), true);
+            } finally {
+                this.syncingEquipment = false;
+            }
+            syncEquipmentToEntity();
+        }
+    }
+}

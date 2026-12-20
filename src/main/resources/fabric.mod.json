@@ -1,0 +1,26 @@
+{
+	"schemaVersion": 1,
+	"id": "gregmod",
+	"version": "1.0.0",
+	"name": "Greg Companion",
+	"description": "Скриптовый напарник Грег.",
+	"authors": ["Danil"],
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.danil.gregmod.GregMod"
+		],
+		"client": [
+			"com.danil.gregmod.GregModClient"
+		]
+	},
+	"mixins": [
+		"gregmod.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.17.2",
+		"minecraft": "1.21.1",
+		"java": ">=21",
+		"fabric-api": "*"
+	}
+}
