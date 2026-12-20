@@ -3,7 +3,9 @@ package com.danil.gregmod;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
 import net.minecraft.commands.Commands;
@@ -23,9 +25,15 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.animal.Animal;
+import net.minecraft.world.entity.animal.IronGolem;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.phys.BlockHitResult;
@@ -55,6 +63,65 @@ public class GregMod implements ModInitializer {
     @Override
     public void onInitialize() {
         FabricDefaultAttributeRegistry.register(GREG, GregEntity.createAttributes());
+
+        // Свидетель: игрок поджигает крипера огнивом или огненным шаром рядом с Грегом
+        UseEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
+            if (!world.isClientSide && entity instanceof Creeper && player instanceof ServerPlayer sp) {
+                ItemStack held = player.getItemInHand(hand);
+                if (held.is(Items.FLINT_AND_STEEL) || held.is(Items.FIRE_CHARGE)) {
+                    GregEntity greg = findGreg(sp);
+                    if (greg != null && greg.distanceToSqr(sp) <= 324.0 && greg.canWitnessCreeperIgnite()) {
+                        greg.resetWitnessCreeperIgnite();
+                        greg.addTrait(GregEntity.RelationshipTrait.RECKLESS, 1);
+                        greg.openChatSession(400);
+                        say(sp, GregSpeech.witnessCreeperIgnite());
+                    }
+                }
+            }
+            return InteractionResult.PASS;
+        });
+
+        // Свидетель: игрок бьёт жителя/голема, крипера в упор или мирное животное / питомца
+        ServerLivingEntityEvents.AFTER_DAMAGE.register((entity, source, baseDamage, damageTaken, blocked) -> {
+            if (entity.level().isClientSide || !(source.getEntity() instanceof ServerPlayer sp)) {
+                return;
+            }
+            if (entity instanceof GregEntity) return;
+            GregEntity greg = findGreg(sp);
+            if (greg == null || greg.distanceToSqr(sp) > 324.0) return;
+
+            if (entity instanceof Villager || entity instanceof IronGolem) {
+                if (greg.canWitnessVillagerHit()) {
+                    greg.resetWitnessVillagerHit();
+                    greg.addTrait(GregEntity.RelationshipTrait.RECKLESS, 1);
+                    greg.openChatSession(400);
+                    say(sp, GregSpeech.witnessVillagerHit());
+                }
+                return;
+            }
+
+            if (entity instanceof Creeper && sp.distanceToSqr(entity) < 16.0) {
+                if (greg.canWitnessCreeperMelee()) {
+                    greg.resetWitnessCreeperMelee();
+                    greg.addTrait(GregEntity.RelationshipTrait.RECKLESS, 1);
+                    greg.openChatSession(400);
+                    say(sp, GregSpeech.witnessCreeperMelee());
+                }
+                return;
+            }
+
+            boolean isTamedPet = entity instanceof TamableAnimal ta && ta.isTame();
+            boolean isPassiveAnimal = entity instanceof Animal;
+            if ((isTamedPet || isPassiveAnimal)
+                    && greg.getMode() != GregEntity.Mode.GUARD
+                    && sp.getFoodData().getFoodLevel() > 14
+                    && greg.canWitnessPassiveHit()) {
+                greg.resetWitnessPassiveHit();
+                greg.addTrait(GregEntity.RelationshipTrait.ABUSIVE, 1);
+                greg.openChatSession(400);
+                say(sp, GregSpeech.witnessPassiveHit());
+            }
+        });
 
         // Воскрешение Грега по ПКМ «Жетоном Грега» по любому блоку
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
@@ -162,6 +229,58 @@ public class GregMod implements ModInitializer {
                                         executeAction(ctx.getSource().getPlayerOrException(),
                                                 new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, amount), true, "");
                                         return 1;
+                            }))
+                    )
+                    .then(Commands.literal("mine")
+                            .executes(ctx -> {
+                                executeAction(ctx.getSource().getPlayerOrException(),
+                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, 16, "ANY", "AUTO"), true, "");
+                                return 1;
+                            })
+                            .then(Commands.literal("tunnel")
+                                    .executes(ctx -> {
+                                        executeAction(ctx.getSource().getPlayerOrException(),
+                                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, 16, "ANY", "TUNNEL"), true, "");
+                                        return 1;
+                                    })
+                                    .then(Commands.argument("amount", IntegerArgumentType.integer(1, 512))
+                                            .executes(ctx -> {
+                                                int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                                executeAction(ctx.getSource().getPlayerOrException(),
+                                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, amount, "ANY", "TUNNEL"), true, "");
+                                                return 1;
+                                            })))
+                            .then(Commands.literal("down")
+                                    .executes(ctx -> {
+                                        executeAction(ctx.getSource().getPlayerOrException(),
+                                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, 16, "ANY", "STAIR_DOWN"), true, "");
+                                        return 1;
+                                    })
+                                    .then(Commands.argument("amount", IntegerArgumentType.integer(1, 512))
+                                            .executes(ctx -> {
+                                                int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                                executeAction(ctx.getSource().getPlayerOrException(),
+                                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, amount, "ANY", "STAIR_DOWN"), true, "");
+                                                return 1;
+                                            })))
+                            .then(Commands.argument("amount", IntegerArgumentType.integer(1, 512))
+                                    .executes(ctx -> {
+                                        int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                        executeAction(ctx.getSource().getPlayerOrException(),
+                                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, amount, "ANY", "AUTO"), true, "");
+                                        return 1;
+                                    }))
+                    )
+                    .then(Commands.literal("torches")
+                            .then(Commands.literal("on").executes(ctx -> {
+                                executeAction(ctx.getSource().getPlayerOrException(),
+                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.TORCHES_ON, 0), true, "");
+                                return 1;
+                            }))
+                            .then(Commands.literal("off").executes(ctx -> {
+                                executeAction(ctx.getSource().getPlayerOrException(),
+                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.TORCHES_OFF, 0), true, "");
+                                return 1;
                             }))
                     )
                     .then(Commands.literal("remove").executes(ctx -> {
@@ -287,8 +406,13 @@ public class GregMod implements ModInitializer {
         if (!fromSlashCommand
                 && (cmd.action() == GregCommandParser.Action.CHOP_WOOD
                 || cmd.action() == GregCommandParser.Action.FISH
-                || cmd.action() == GregCommandParser.Action.GUARD)) {
+                || cmd.action() == GregCommandParser.Action.MINE_ORE
+                || cmd.action() == GregCommandParser.Action.GUARD
+                || cmd.action() == GregCommandParser.Action.PRONOUN_ATTACK)) {
             if (GregDialogueEngine.checkStrikeBlock(greg, player)) {
+                return;
+            }
+            if (GregDialogueEngine.tryStartBargain(greg, player, cmd)) {
                 return;
             }
         }
@@ -348,6 +472,7 @@ public class GregMod implements ModInitializer {
             }
             case SET_HOME -> {
                 BlockPos pos = greg.setHomeFromPlayer(player);
+                greg.setContextPos(pos, player.level().dimension().location().toString(), "дом");
                 greg.openChatSession(400);
                 say(player, GregSpeech.homeSet(pos.getX(), pos.getY(), pos.getZ()) + queueSuffix + shoutSuffix);
             }
@@ -374,6 +499,33 @@ public class GregMod implements ModInitializer {
                     greg.clearQueuedTask();
                     say(player, GregSpeech.fishNoRod() + shoutSuffix);
                 }
+            }
+            case MINE_ORE -> {
+                greg.openChatSession(400);
+                GregEntity.OreFilter filter = GregEntity.OreFilter.fromName(cmd.textA());
+                GregEntity.MineStyle style = GregEntity.MineStyle.fromName(cmd.textB());
+                if (greg.startMiningOre(cmd.amount(), filter, style, player.getDirection())) {
+                    String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
+                    String startMsg = switch (style) {
+                        case STAIR_DOWN -> GregSpeech.mineStairsStart(cmd.amount(), filter.labelRu(), filter.targetMineY());
+                        case TUNNEL -> GregSpeech.mineTunnelStart(cmd.amount(), filter.labelRu());
+                        case AUTO -> GregSpeech.mineStart(cmd.amount(), filter.labelRu(), tier);
+                    };
+                    say(player, startMsg + risk + queueSuffix + shoutSuffix);
+                } else {
+                    greg.clearQueuedTask();
+                    say(player, GregSpeech.mineNoPickaxe() + shoutSuffix);
+                }
+            }
+            case TORCHES_ON -> {
+                greg.openChatSession(400);
+                greg.setAutoTorchesEnabled(true);
+                say(player, GregSpeech.torchesOn() + queueSuffix + shoutSuffix);
+            }
+            case TORCHES_OFF -> {
+                greg.openChatSession(400);
+                greg.setAutoTorchesEnabled(false);
+                say(player, GregSpeech.torchesOff() + queueSuffix + shoutSuffix);
             }
             case DELIVERY_CHEST -> {
                 greg.openChatSession(400);

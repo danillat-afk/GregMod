@@ -7,7 +7,11 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stats;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.animal.IronGolem;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.npc.Villager;
@@ -56,12 +60,14 @@ public class GregDialogueEngine {
         OFFER_GUARD,
         OFFER_FOLLOW,
         OFFER_FISH,
+        OFFER_MINE_ORE,
         OFFER_GO_HOME,
         TELLING_JOKES,
         WAIT_APOLOGY,
         ASKED_FOR_FOOD,
         PLAYING_RPS,
-        WAIT_DIAMOND_COUNT
+        WAIT_DIAMOND_COUNT,
+        BARGAIN_CONFIRM
     }
 
     private static final String[] RPS_NAMES = {"камень", "ножницы", "бумага"};
@@ -117,6 +123,7 @@ public class GregDialogueEngine {
     public static String buildRiskForecast(GregEntity greg, GregCommandParser.Action action) {
         if (action != GregCommandParser.Action.CHOP_WOOD
                 && action != GregCommandParser.Action.FISH
+                && action != GregCommandParser.Action.MINE_ORE
                 && action != GregCommandParser.Action.GUARD) {
             return "";
         }
@@ -126,8 +133,9 @@ public class GregDialogueEngine {
         boolean lowHp = greg.getHealth() < greg.getMaxHealth() * 0.6f;
         boolean bareHand = greg.getMainHandItem().isEmpty()
                 && (action == GregCommandParser.Action.CHOP_WOOD || action == GregCommandParser.Action.GUARD);
+        boolean noTorchesForMine = action == GregCommandParser.Action.MINE_ORE && !greg.hasTorches();
 
-        if (!night && !storm && !lowHp && !bareHand) {
+        if (!night && !storm && !lowHp && !bareHand && !noTorchesForMine) {
             return "";
         }
 
@@ -136,14 +144,120 @@ public class GregDialogueEngine {
         if (storm) chance -= 15;
         if (lowHp) chance -= 28;
         if (bareHand) chance -= 20;
+        if (noTorchesForMine) chance -= 15;
         chance = Math.max(8, Math.min(85, chance + greg.getRandom().nextInt(11) - 5));
         return " " + GregSpeech.riskForecast(chance);
+    }
+
+    public static boolean tryStartBargain(
+            GregEntity greg,
+            ServerPlayer player,
+            GregCommandParser.ParsedCommand cmd
+    ) {
+        if (greg.isOnStrike()) {
+            return false;
+        }
+        GregCommandParser.Action action = cmd.action();
+        boolean isCombat = action == GregCommandParser.Action.GUARD
+                || action == GregCommandParser.Action.PRONOUN_ATTACK;
+        boolean isRiskyWork = action == GregCommandParser.Action.CHOP_WOOD
+                || action == GregCommandParser.Action.FISH
+                || action == GregCommandParser.Action.MINE_ORE;
+        if (!isCombat && !isRiskyWork) {
+            return false;
+        }
+
+        long dayTime = greg.level().getDayTime() % 24000L;
+        boolean nightOrStorm = (dayTime >= 13000L && dayTime <= 23000L) || greg.level().isThundering();
+
+        // Условие 1: HP Грега < 45% и нет безопасной еды
+        if (greg.getHealth() < greg.getMaxHealth() * 0.45f && !greg.hasSafeFoodInBackpack()) {
+            greg.setPendingBargain(cmd, "FOOD");
+            greg.setPendingTopic(PendingTopic.BARGAIN_CONFIRM);
+            greg.openChatSession(400);
+            greg.chatToOwner(player, GregSpeech.bargainNeedFood());
+            return true;
+        }
+
+        // Условие 2: боевая задача без оружия в руке (или HP < 60% и нет брони)
+        if (isCombat && (!greg.hasCombatWeapon() || (greg.getHealth() < greg.getMaxHealth() * 0.60f && !greg.hasAnyArmor()))) {
+            greg.setPendingBargain(cmd, "WEAPON");
+            greg.setPendingTopic(PendingTopic.BARGAIN_CONFIRM);
+            greg.openChatSession(400);
+            greg.chatToOwner(player, GregSpeech.bargainNeedWeapon());
+            return true;
+        }
+
+        // Условие 3: ночь/гроза и у игрока в основной руке почти сломанный инструмент/оружие (<=12%)
+        ItemStack playerHand = player.getMainHandItem();
+        if (nightOrStorm && !playerHand.isEmpty() && playerHand.isDamageableItem()) {
+            int max = playerHand.getMaxDamage();
+            int rem = max - playerHand.getDamageValue();
+            if (max > 0 && rem * 100 <= max * 12) {
+                greg.setPendingBargain(cmd, "CONDITIONS");
+                greg.setPendingTopic(PendingTopic.BARGAIN_CONFIRM);
+                greg.openChatSession(400);
+                greg.chatToOwner(player, GregSpeech.bargainBadConditions());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void onBargainGiftReceived(GregEntity greg, Player owner) {
+        GregCommandParser.ParsedCommand pending = greg.getPendingBargainCommand();
+        if (pending == null) return;
+        greg.clearPendingBargain();
+        greg.setPendingTopic(PendingTopic.NONE);
+        greg.adjustMood(8);
+        greg.chatToOwner(owner, GregSpeech.bargainAcceptedGift());
+        greg.executeCommandDirectly(owner, pending);
+    }
+
+    public static void tickEchoSpots(GregEntity greg, Player owner, boolean inCombat) {
+        if (inCombat || greg.tickCount % 60 != 0 || greg.getEchoSpots().isEmpty()) {
+            return;
+        }
+        String currentDim = greg.level().dimension().location().toString();
+        long now = greg.level().getGameTime();
+        BlockPos ownerPos = owner.blockPosition();
+
+        for (GregEntity.EchoSpot spot : greg.getEchoSpots()) {
+            if (!currentDim.equals(spot.dim)) continue;
+            double distSq = ownerPos.distSqr(spot.pos);
+            if (distSq > 32.0 * 32.0) {
+                spot.playerLeftArea = true;
+                continue;
+            }
+            if (spot.playerLeftArea && distSq <= 14.0 * 14.0 && now - spot.lastCommentTick > 6000L) {
+                spot.playerLeftArea = false;
+                spot.lastCommentTick = now;
+                boolean ownerGeared = owner.getHealth() >= owner.getMaxHealth() * 0.8f
+                        && !owner.getMainHandItem().isEmpty()
+                        && owner.getArmorValue() >= 4;
+                boolean gregGeared = greg.getHealth() >= greg.getMaxHealth() * 0.8f
+                        && (greg.hasAnyArmor() || greg.hasCombatWeapon());
+                boolean isNight = (greg.level().getDayTime() % 24000L) >= 13000L
+                        && (greg.level().getDayTime() % 24000L) <= 23000L;
+
+                if (ownerGeared && gregGeared && !isNight) {
+                    greg.chatToOwner(owner, GregSpeech.dejavuGeared());
+                } else {
+                    greg.chatToOwner(owner, GregSpeech.dejavuUnprepared());
+                }
+                return;
+            }
+        }
     }
 
     public static void onReceivedFood(GregEntity greg, Player owner) {
         if (owner == null) return;
         greg.recordEvent(EventType.GOT_FOOD, "");
         greg.addTrait(GregEntity.RelationshipTrait.GENEROUS, 2);
+        if (greg.getPendingTopic() == PendingTopic.BARGAIN_CONFIRM && greg.getPendingBargainCommand() != null) {
+            onBargainGiftReceived(greg, owner);
+            return;
+        }
         boolean wasOnStrike = greg.isOnStrike();
         greg.adjustMood(15);
         if (wasOnStrike) {
@@ -304,6 +418,11 @@ public class GregDialogueEngine {
                             greg.setMode(GregEntity.Mode.FOLLOW);
                         }
                     }
+                    case "mine" -> {
+                        if (greg.getMode() == GregEntity.Mode.MINE_ORE) {
+                            greg.setMode(GregEntity.Mode.FOLLOW);
+                        }
+                    }
                     case "follow" -> {
                         if (greg.getMode() == GregEntity.Mode.FOLLOW) {
                             greg.setMode(GregEntity.Mode.STAY);
@@ -353,6 +472,29 @@ public class GregDialogueEngine {
                 }
             }
             case CHAT_MEMORY_PLACES -> reply = buildMemoryPlacesReply(greg, cmd.textA());
+            case PRONOUN_GO_THERE -> reply = handlePronounGoThere(greg);
+            case PRONOUN_ATTACK -> reply = handlePronounAttack(greg, player);
+            case PRONOUN_PICKUP -> reply = handlePronounPickup(greg, player);
+            case PRONOUN_CANCEL -> {
+                String task = greg.getLastTaskLabel();
+                greg.clearQueuedTask();
+                greg.clearPendingBargain();
+                greg.setPendingTopic(PendingTopic.NONE);
+                greg.setMode(GregEntity.Mode.STAY);
+                reply = GregSpeech.pronounCancelTask(task);
+            }
+            case CHAT_BRAG -> {
+                GregEntity.RelationshipTrait dom = greg.getDominantTrait();
+                float silentChance = (dom == GregEntity.RelationshipTrait.CHEATER
+                        || dom == GregEntity.RelationshipTrait.RECKLESS) ? 0.75f : 0.50f;
+                if (greg.getRandom().nextFloat() < silentChance) {
+                    reply = GregSpeech.silentBarkBrag();
+                } else if (greg.hasRecentEvent(EventType.OWNER_CHEATED)) {
+                    reply = GregSpeech.roastAfterCheat();
+                } else {
+                    reply = GregSpeech.bragMock();
+                }
+            }
             case CHAT_BET -> reply = GregSpeech.chatBet();
             case CHAT_COIN_FLIP -> {
                 int roll = greg.getRandom().nextInt(100);
@@ -457,6 +599,11 @@ public class GregDialogueEngine {
             greg.chatToOwner(player, GregSpeech.whatToDoNightGuard());
             return;
         }
+        if (!greg.level().canSeeSky(greg.blockPosition()) && greg.blockPosition().getY() < 50 && greg.hasPickaxe()) {
+            greg.setPendingTopic(PendingTopic.OFFER_MINE_ORE);
+            greg.chatToOwner(player, GregSpeech.proactiveOfferMine());
+            return;
+        }
         boolean anyoneHasRod = greg.hasFishingRod() || playerHasFishingRod(player);
         if (greg.level().isRaining() || anyoneHasRod) {
             greg.setPendingTopic(PendingTopic.OFFER_FISH);
@@ -485,6 +632,27 @@ public class GregDialogueEngine {
 
     public static boolean handleFollowUp(GregEntity greg, ServerPlayer player, String rawText) {
         PendingTopic topic = greg.getPendingTopic();
+
+        // Торг перед опасной/боевой задачей
+        if (topic == PendingTopic.BARGAIN_CONFIRM && greg.getPendingBargainCommand() != null) {
+            String decision = GregCommandParser.parseBargainResponse(rawText);
+            if ("INSIST".equals(decision)) {
+                GregCommandParser.ParsedCommand pending = greg.getPendingBargainCommand();
+                greg.clearPendingBargain();
+                greg.setPendingTopic(PendingTopic.NONE);
+                greg.openChatSession(400);
+                greg.chatToOwner(player, GregSpeech.bargainForced());
+                greg.executeCommandDirectly(player, pending);
+                return true;
+            }
+            if ("CANCEL".equals(decision)) {
+                greg.clearPendingBargain();
+                greg.setPendingTopic(PendingTopic.NONE);
+                greg.openChatSession(400);
+                greg.chatToOwner(player, GregSpeech.bargainCancelled());
+                return true;
+            }
+        }
 
         // Мини-игра «Камень-ножницы-бумага» перехватывает ход раньше обычного parseFollowUp
         if (topic == PendingTopic.PLAYING_RPS) {
@@ -613,6 +781,23 @@ public class GregDialogueEngine {
                         greg.chatToOwner(player, GregSpeech.fishStart(8, tier));
                     } else {
                         greg.chatToOwner(player, GregSpeech.fishNoRod());
+                    }
+                    return true;
+                }
+                if (fu == GregCommandParser.FollowUp.NO) {
+                    greg.setPendingTopic(PendingTopic.NONE);
+                    greg.chatToOwner(player, GregSpeech.followUpDecline());
+                    return true;
+                }
+            }
+            case OFFER_MINE_ORE -> {
+                if (fu == GregCommandParser.FollowUp.YES) {
+                    greg.setPendingTopic(PendingTopic.NONE);
+                    if (checkStrikeBlock(greg, player)) return true;
+                    if (greg.startMiningOre(16, GregEntity.OreFilter.ANY)) {
+                        greg.chatToOwner(player, GregSpeech.mineStart(16, GregEntity.OreFilter.ANY.labelRu(), tier));
+                    } else {
+                        greg.chatToOwner(player, GregSpeech.mineNoPickaxe());
                     }
                     return true;
                 }
@@ -926,10 +1111,103 @@ public class GregDialogueEngine {
                 return;
             }
             if (!villagers.isEmpty()) {
+                greg.setContextPos(villagers.get(0).blockPosition(), currentDim, "деревня");
                 greg.chatToOwner(owner, GregSpeech.poiVillager());
                 greg.resetPoiCooldown();
             }
         }
+    }
+
+    private static String handlePronounGoThere(GregEntity greg) {
+        BlockPos pos = greg.getFreshContextPos();
+        String dim = greg.getLastContextDim();
+        String label = greg.getLastContextLabel();
+        if (pos == null) {
+            return GregSpeech.pronounNoPlace();
+        }
+        String currentDim = greg.level().dimension().location().toString();
+        if (dim != null && !dim.equals(currentDim)) {
+            return GregSpeech.memoryPlaceOtherDim(label);
+        }
+        int dist = (int) Math.round(Math.sqrt(greg.blockPosition().distSqr(pos)));
+        if (dist > 80) {
+            return formatMemoryPlace(greg, label, pos, dim, currentDim);
+        }
+        greg.startGoContextPos(pos);
+        return GregSpeech.pronounGoingThere(label);
+    }
+
+    private static String handlePronounAttack(GregEntity greg, ServerPlayer player) {
+        LivingEntity target = findLookedAtEntity(greg, player, 16.0);
+        if (target == null) {
+            LivingEntity lastHurt = player.getLastHurtMob();
+            if (lastHurt != null && lastHurt.isAlive() && lastHurt != greg && !lastHurt.getUUID().equals(player.getUUID())) {
+                target = lastHurt;
+            } else {
+                LivingEntity lastHurtBy = player.getLastHurtByMob();
+                if (lastHurtBy != null && lastHurtBy.isAlive() && lastHurtBy != greg && !lastHurtBy.getUUID().equals(player.getUUID())) {
+                    target = lastHurtBy;
+                }
+            }
+        }
+        if (target == null) {
+            return GregSpeech.pronounNoTarget();
+        }
+        if (target instanceof Creeper) {
+            return GregSpeech.pronounRefuseCreeper();
+        }
+        if (target instanceof Mob mob && mob.isAlive()) {
+            greg.setTarget(mob);
+            return GregSpeech.pronounAttackTarget(mob.getName().getString());
+        }
+        return GregSpeech.pronounNoTarget();
+    }
+
+    private static LivingEntity findLookedAtEntity(GregEntity greg, ServerPlayer player, double maxDist) {
+        Vec3 eye = player.getEyePosition();
+        Vec3 look = player.getLookAngle().normalize();
+        List<LivingEntity> candidates = greg.level().getEntitiesOfClass(
+                LivingEntity.class,
+                player.getBoundingBox().inflate(maxDist),
+                e -> e.isAlive() && e != player && e != greg && e instanceof Mob
+        );
+        LivingEntity best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (LivingEntity e : candidates) {
+            Vec3 to = e.getBoundingBox().getCenter().subtract(eye);
+            double dist = to.length();
+            if (dist < 0.1 || dist > maxDist) continue;
+            double dot = look.dot(to.normalize());
+            if (dot >= 0.90 && player.hasLineOfSight(e)) {
+                double score = dist * (1.2 - dot);
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = e;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static String handlePronounPickup(GregEntity greg, ServerPlayer player) {
+        List<ItemEntity> items = greg.level().getEntitiesOfClass(
+                ItemEntity.class,
+                player.getBoundingBox().inflate(12.0),
+                e -> e.isAlive() && !e.getItem().isEmpty()
+        );
+        if (items.isEmpty()) {
+            items = greg.level().getEntitiesOfClass(
+                    ItemEntity.class,
+                    greg.getBoundingBox().inflate(12.0),
+                    e -> e.isAlive() && !e.getItem().isEmpty()
+            );
+        }
+        if (items.isEmpty()) {
+            return GregSpeech.pronounNoItem();
+        }
+        items.sort(Comparator.comparingDouble(greg::distanceToSqr));
+        greg.startPickupItem(items.get(0));
+        return GregSpeech.pronounPickupStart();
     }
 
     public static String poiLabelRu(String poiType) {
@@ -952,16 +1230,19 @@ public class GregDialogueEngine {
 
         String h = hint == null ? "all" : hint;
         if ("death".equals(h)) {
+            if (deathPos != null) greg.setContextPos(deathPos, deathDim, "место твоей смерти");
             return formatMemoryPlace(greg, "место твоей смерти", deathPos, deathDim, currentDim);
         }
         if ("village".equals(h)) {
             if ("VILLAGE".equals(poiType) && poiPos != null) {
+                greg.setContextPos(poiPos, poiDim, "деревня");
                 return formatMemoryPlace(greg, "деревня", poiPos, poiDim, currentDim);
             }
             return "Я пока деревню рядом не запоминал.";
         }
         if ("portal".equals(h)) {
             if ("PORTAL".equals(poiType) && poiPos != null) {
+                greg.setContextPos(poiPos, poiDim, "портал в Незер");
                 return formatMemoryPlace(greg, "портал в Незер", poiPos, poiDim, currentDim);
             }
             return "Портал я пока не встречал и не записал.";
