@@ -112,10 +112,12 @@ public class GregMod implements ModInitializer {
 
             boolean isTamedPet = entity instanceof TamableAnimal ta && ta.isTame();
             boolean isPassiveAnimal = entity instanceof Animal;
-            if ((isTamedPet || isPassiveAnimal)
+            boolean allowPassiveWitness = isTamedPet
+                    || (isPassiveAnimal
                     && greg.getMode() != GregEntity.Mode.GUARD
-                    && sp.getFoodData().getFoodLevel() > 14
-                    && greg.canWitnessPassiveHit()) {
+                    && greg.getMode() != GregEntity.Mode.HUNT_FOOD
+                    && sp.getFoodData().getFoodLevel() > 14);
+            if (allowPassiveWitness && greg.canWitnessPassiveHit()) {
                 greg.resetWitnessPassiveHit();
                 greg.addTrait(GregEntity.RelationshipTrait.ABUSIVE, 1);
                 greg.openChatSession(400);
@@ -230,6 +232,20 @@ public class GregMod implements ModInitializer {
                                                 new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, amount), true, "");
                                         return 1;
                             }))
+                    )
+                    .then(Commands.literal("hunt")
+                            .executes(ctx -> {
+                                executeAction(ctx.getSource().getPlayerOrException(),
+                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.HUNT_FOOD, 10), true, "");
+                                return 1;
+                            })
+                            .then(Commands.argument("amount", IntegerArgumentType.integer(1, 512))
+                                    .executes(ctx -> {
+                                        int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                        executeAction(ctx.getSource().getPlayerOrException(),
+                                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.HUNT_FOOD, amount), true, "");
+                                        return 1;
+                                    }))
                     )
                     .then(Commands.literal("mine")
                             .executes(ctx -> {
@@ -406,6 +422,7 @@ public class GregMod implements ModInitializer {
         if (!fromSlashCommand
                 && (cmd.action() == GregCommandParser.Action.CHOP_WOOD
                 || cmd.action() == GregCommandParser.Action.FISH
+                || cmd.action() == GregCommandParser.Action.HUNT_FOOD
                 || cmd.action() == GregCommandParser.Action.MINE_ORE
                 || cmd.action() == GregCommandParser.Action.GUARD
                 || cmd.action() == GregCommandParser.Action.PRONOUN_ATTACK)) {
@@ -499,6 +516,12 @@ public class GregMod implements ModInitializer {
                     greg.clearQueuedTask();
                     say(player, GregSpeech.fishNoRod() + shoutSuffix);
                 }
+            }
+            case HUNT_FOOD -> {
+                greg.openChatSession(400);
+                greg.startHuntingFood(cmd.amount());
+                String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
+                say(player, GregSpeech.huntStart(cmd.amount(), tier) + risk + queueSuffix + shoutSuffix);
             }
             case MINE_ORE -> {
                 greg.openChatSession(400);

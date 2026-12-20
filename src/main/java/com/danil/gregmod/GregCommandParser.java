@@ -16,6 +16,7 @@ public class GregCommandParser {
         GO_HOME,
         CHOP_WOOD,
         FISH,
+        HUNT_FOOD,
         MINE_ORE,
         TORCHES_ON,
         TORCHES_OFF,
@@ -91,7 +92,7 @@ public class GregCommandParser {
         public boolean isActionCommand() {
             return switch (action) {
                 case TELEPORT, FOLLOW, STAY, GUARD, SET_HOME, GO_HOME,
-                     CHOP_WOOD, FISH, MINE_ORE, TORCHES_ON, TORCHES_OFF,
+                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, TORCHES_ON, TORCHES_OFF,
                      DELIVERY_CHEST, DELIVERY_OWNER, DELIVERY_KEEP, DELIVERY_ASK,
                      PRONOUN_GO_THERE, PRONOUN_ATTACK, PRONOUN_PICKUP -> true;
                 default -> false;
@@ -295,24 +296,30 @@ public class GregCommandParser {
             return orChoice;
         }
 
-        // 10. Добыча дерева
-        if (containsAny(text,
-                "дерев", "бревн", "бревен", "доск", "сруб", "поруб", "наруб", "лесоруб", "дров", "руби")) {
+        // 10. Добыча дерева (исключаем слово «деревня»)
+        if ((text.contains("дерев") && !text.contains("деревн"))
+                || containsAny(text, "бревн", "бревен", "доск", "сруб", "поруб", "наруб", "лесоруб", "дров", "руби")) {
             int amount = extractAmount(text, 16);
             return new ParsedCommand(Action.CHOP_WOOD, amount);
         }
 
-        // 10a. Шахтёр v1 (MINE_ORE) — ПОСЛЕ CHOP_WOOD и CHAT_OR_CHOICE, ДО FISH / FOLLOW / GUARD
-        ParsedCommand mineCmd = parseMineOre(text);
-        if (mineCmd != null) {
-            return mineCmd;
-        }
-
-        // 10b. Рыбалка (ПЕРЕД GUARD/FOLLOW/CHAT_FOOD)
+        // 10a. Рыбалка (ПЕРЕД HUNT_FOOD и MINE_ORE, чтобы «добудь рыбы» шло в рыбалку)
         if (containsAny(text,
                 "рыбалк", "порыбач", "рыбач", "рыб", "налови", "удочк")) {
             int amount = extractAmount(text, 8);
             return new ParsedCommand(Action.FISH, amount);
+        }
+
+        // 10b. Добыча еды / охота (ПЕРЕД MINE_ORE, чтобы «добудь еды»/«надыбай мяса» не ушло в шахтёра)
+        ParsedCommand huntCmd = parseHuntFood(text);
+        if (huntCmd != null) {
+            return huntCmd;
+        }
+
+        // 10c. Шахтёр v2 (MINE_ORE) — ПОСЛЕ CHOP_WOOD / FISH / HUNT_FOOD, ДО FOLLOW / GUARD
+        ParsedCommand mineCmd = parseMineOre(text);
+        if (mineCmd != null) {
+            return mineCmd;
         }
 
         // 10b. Контекстные местоимения («туда», «вали его», «фас», «забери») ПЕРЕД GUARD и FOLLOW
@@ -443,7 +450,7 @@ public class GregCommandParser {
         }
 
         if (containsAny(text,
-                "жрать", "есть хочу", "голодный", "покорми", "еда", "пожрать", "хавать", "кушать")) {
+                "жрать", "есть хочу", "хочу есть", "хочу жрать", "голодный", "покорми", "еда", "пожрать", "хавать", "кушать")) {
             return new ParsedCommand(Action.CHAT_FOOD, 0);
         }
 
@@ -474,6 +481,12 @@ public class GregCommandParser {
                 "вылезай из шахт", "заканчивай с шахт", "хватит шахт")) {
             return new ParsedCommand(Action.CHAT_NEGATION, 0, "mine", null);
         }
+        if (containsAny(text,
+                "не охот", "хватит охот", "перестань охот",
+                "не бей животн", "не трогай коров", "не трогай животн",
+                "хватит еды", "хватит мяса")) {
+            return new ParsedCommand(Action.CHAT_NEGATION, 0, "hunt", null);
+        }
         if (containsAny(text, "не руби", "не пили", "не вали", "не надо рубить", "хватит рубить", "перестань рубить")) {
             return new ParsedCommand(Action.CHAT_NEGATION, 0, "chop", null);
         }
@@ -488,6 +501,28 @@ public class GregCommandParser {
         }
         if (containsAny(text, "не тащи", "не носи", "не надо тащить")) {
             return new ParsedCommand(Action.CHAT_NEGATION, 0, "generic", null);
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseHuntFood(String text) {
+        boolean hasHuntWord = Pattern.compile("(?<![а-яa-z0-9_])(?:охот[ауеы]?|охоться|поохот[а-я]*|охотник[а-я]*)(?![а-яa-z0-9_])").matcher(text).find()
+                || containsAny(text, "на охоту", "завали коров", "зарежь", "набей мяс", "набей коров", "набей свин", "набей овец");
+        boolean hasFoodTarget = containsAny(text,
+                "мяс", "говядин", "свинин", "баранин", "курятин",
+                "стейк", "хавчик", "провизи", "жратв", "ягод",
+                "коров", "свинь", "свиней", "овец", "овц", "куриц", "кролик")
+                || Pattern.compile("(?<![а-яa-z0-9_])(?:еда|еды|еду|едой|еде|кур|куры|курочк[а-я]*)(?![а-яa-z0-9_])").matcher(text).find();
+        boolean hasAcquireVerb = containsAny(text,
+                "добы", "добуд", "надобы", "надыба", "раздоб", "достан", "достать",
+                "принес", "натаска", "собери", "насобира", "найди", "ищи", "поищи",
+                "нафарм", "пофарм", "фарм", "набей", "побей", "убей", "завали",
+                "сгоняй за", "сходи за", "нужна", "нужно", "нужны", "надо",
+                "не хватает", "кончил", "закончил", "мало",
+                "помоги с", "займись", "пора за", "го за", "давай за", "погнали за", "пошли за");
+        if (hasHuntWord || (hasFoodTarget && (hasAcquireVerb || text.contains("хочу мяс")))) {
+            int amount = extractAmount(text, 10);
+            return new ParsedCommand(Action.HUNT_FOOD, amount);
         }
         return null;
     }

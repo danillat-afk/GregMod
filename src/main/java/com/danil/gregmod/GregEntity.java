@@ -14,6 +14,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.Containers;
 import net.minecraft.world.InteractionHand;
@@ -36,6 +37,13 @@ import net.minecraft.world.entity.ai.goal.OpenDoorGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.animal.Animal;
+import net.minecraft.world.entity.animal.Chicken;
+import net.minecraft.world.entity.animal.Cow;
+import net.minecraft.world.entity.animal.MushroomCow;
+import net.minecraft.world.entity.animal.Pig;
+import net.minecraft.world.entity.animal.Rabbit;
+import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.AbstractSkeleton;
 import net.minecraft.world.entity.monster.Creeper;
@@ -64,6 +72,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Path;
@@ -98,6 +107,7 @@ public class GregEntity extends PathfinderMob {
         GO_HOME,
         CHOP_WOOD,
         FISH,
+        HUNT_FOOD,
         MINE_ORE,
         DELIVERING,
         GO_CONTEXT_POS,
@@ -454,6 +464,34 @@ public class GregEntity extends PathfinderMob {
     private int mineTunnelCommentCooldown = 0;
     private static final int MAX_TUNNEL_STEPS = 140;
 
+    // Шахтёр v3: рейс на разгрузку в сундук при полном рюкзаке, крафт факелов, атмосфера шахты
+    private boolean mineResumePending = false;
+    private int mineTripCount = 0;
+    private int resumeTarget = 0;
+    private int resumeCollected = 0;
+    private int resumeTrips = 0;
+    private int resumeSteps = 0;
+    private int resumeAtmoFlags = 0;
+    private OreFilter resumeFilter = OreFilter.ANY;
+    private MineStyle resumeStyle = MineStyle.AUTO;
+    private boolean resumeTunnelActive = false;
+    private Direction resumeDir = Direction.NORTH;
+    private BlockPos resumeCursor = null;
+    private BlockPos mineReturnPos = null;
+    private int mineReturnTicks = 0;
+    private int torchCraftCooldown = 0;
+    private int mineAtmoCooldown = 600;
+    private int mineAtmoFlags = 0;
+    private static final int ATMO_BEDROCK = 1;
+    private static final int ATMO_DEEPSLATE = 2;
+    private static final int ATMO_DEEPDARK = 4;
+    private static final int ATMO_ANCIENT = 8;
+    private static final int ATMO_SPAWNER = 16;
+    private static final int ATMO_GEODE = 32;
+    private static final int ATMO_STORM = 64;
+    private static final int ATMO_RAIN = 128;
+    private static final int ATMO_NIGHT = 256;
+
     private boolean autoTorchesEnabled = true;
     private int torchPlaceCooldown = 0;
     private int torchEmptyWarnCooldown = 0;
@@ -470,6 +508,21 @@ public class GregEntity extends PathfinderMob {
     private boolean fishingLineCast = false;
     private int fishingWaitTicks = 0;
     private int fishingBiteTicks = 0;
+
+    // =========================================================================
+    // ДОБЫЧА ЕДЫ / ОХОТА (HUNT_FOOD)
+    // =========================================================================
+    private int foodTargetAmount = 0;
+    private int foodCollected = 0;
+    private int foodHuntedTotal = 0;
+    private UUID currentPreyUuid = null;
+    private BlockPos currentBerryPos = null;
+    private int huntAttackCooldown = 0;
+    private int huntLootWaitTicks = 0;
+    private int huntStaleTicks = 0;
+    private int huntBerryCommentCooldown = 0;
+    private final Set<UUID> unreachablePrey = new HashSet<>();
+    private final Set<UUID> unreachableDrops = new HashSet<>();
 
     private record FishingSpot(BlockPos standPos, BlockPos waterPos) {}
 
@@ -799,6 +852,7 @@ public class GregEntity extends PathfinderMob {
     public void startGoContextPos(BlockPos pos) {
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.contextMoveTarget = pos.immutable();
@@ -809,6 +863,7 @@ public class GregEntity extends PathfinderMob {
     public void startPickupItem(ItemEntity item) {
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.pickupTargetUuid = item.getUUID();
@@ -887,6 +942,7 @@ public class GregEntity extends PathfinderMob {
         }
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
@@ -910,6 +966,10 @@ public class GregEntity extends PathfinderMob {
         this.tunnelStepsDug = 0;
         this.tunnelTurnsInRow = 0;
         this.tunnelCursorApproachTicks = 0;
+        this.mineResumePending = false;
+        this.mineTripCount = 0;
+        this.mineReturnPos = null;
+        this.mineAtmoFlags = 0;
         this.taskCollectedItems.clear();
         this.searchCooldown = 0;
         this.mode = Mode.MINE_ORE;
@@ -970,6 +1030,10 @@ public class GregEntity extends PathfinderMob {
                 } else {
                     chat(owner, GregSpeech.fishNoRod());
                 }
+            }
+            case HUNT_FOOD -> {
+                startHuntingFood(cmd.amount());
+                chat(owner, GregSpeech.huntStart(cmd.amount(), tier));
             }
             case MINE_ORE -> {
                 OreFilter filter = OreFilter.fromName(cmd.textA());
@@ -1068,6 +1132,7 @@ public class GregEntity extends PathfinderMob {
                 this.mobsKilledTotal,
                 this.fishCaughtTotal,
                 this.oresMinedTotal,
+                this.foodHuntedTotal,
                 this.ownerHitsCount,
                 this.gregDeathsCount,
                 this.ownerDeathsSeen,
@@ -1208,6 +1273,7 @@ public class GregEntity extends PathfinderMob {
         data.putInt("StatTrees", this.treesChoppedTotal);
         data.putInt("StatMobs", this.mobsKilledTotal);
         data.putInt("StatFish", this.fishCaughtTotal);
+        data.putInt("StatFood", this.foodHuntedTotal);
         data.putInt("StatOres", this.oresMinedTotal);
         data.putBoolean("GregAutoTorches", this.autoTorchesEnabled);
         data.putInt("StatOwnerHits", this.ownerHitsCount);
@@ -1263,6 +1329,7 @@ public class GregEntity extends PathfinderMob {
         this.treesChoppedTotal = data.getInt("StatTrees");
         this.mobsKilledTotal = data.getInt("StatMobs");
         this.fishCaughtTotal = data.getInt("StatFish");
+        this.foodHuntedTotal = data.getInt("StatFood");
         this.oresMinedTotal = data.getInt("StatOres");
         this.autoTorchesEnabled = !data.contains("GregAutoTorches") || data.getBoolean("GregAutoTorches");
         this.ownerHitsCount = data.getInt("StatOwnerHits");
@@ -1305,6 +1372,7 @@ public class GregEntity extends PathfinderMob {
         if (this.mode != mode) {
             if (this.mode == Mode.CHOP_WOOD) this.lastTaskLabel = "рубил лес";
             else if (this.mode == Mode.FISH) this.lastTaskLabel = "рыбачил";
+            else if (this.mode == Mode.HUNT_FOOD) this.lastTaskLabel = "охотился за едой";
             else if (this.mode == Mode.MINE_ORE) this.lastTaskLabel = "копал руду";
             else if (this.mode == Mode.GUARD) this.lastTaskLabel = "охранял";
             else if (this.mode == Mode.GO_HOME) this.lastTaskLabel = "шёл домой";
@@ -1314,6 +1382,7 @@ public class GregEntity extends PathfinderMob {
             else if (this.mode == Mode.FOLLOW) this.lastTaskLabel = "просто шёл";
         }
         this.mode = mode;
+        this.mineResumePending = false;
         this.awaitingDeliveryChoice = false;
         this.followBlockedNotified = false;
         this.followBlockedTicks = 0;
@@ -1324,6 +1393,9 @@ public class GregEntity extends PathfinderMob {
         }
         if (mode != Mode.FISH) {
             clearFishingState();
+        }
+        if (mode != Mode.HUNT_FOOD) {
+            clearHuntingState();
         }
         if (mode != Mode.MINE_ORE) {
             clearMiningState();
@@ -1391,6 +1463,7 @@ public class GregEntity extends PathfinderMob {
         }
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
@@ -1415,6 +1488,7 @@ public class GregEntity extends PathfinderMob {
             case GO_HOME -> "топаю домой";
             case CHOP_WOOD -> "валю лес (" + this.woodCollected + "/" + this.woodTargetAmount + ")";
             case FISH -> "рыбачу (" + this.fishCaught + "/" + this.fishTargetAmount + ")";
+            case HUNT_FOOD -> "добываю еду (" + this.foodCollected + "/" + this.foodTargetAmount + ")";
             case MINE_ORE -> (this.tunnelActive ? "копаю шахту (" : "копаю ") + this.currentOreFilter.labelRu() + " (" + this.oresCollected + "/" + this.oreTargetAmount + ")";
             case DELIVERING -> "тащу лут";
             case GO_CONTEXT_POS -> "иду к метке";
@@ -1568,6 +1642,7 @@ public class GregEntity extends PathfinderMob {
     public void startChoppingWood(int amount) {
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
@@ -1591,6 +1666,7 @@ public class GregEntity extends PathfinderMob {
         }
         clearCurrentChopTarget();
         clearFishingState();
+        clearHuntingState();
         clearMiningState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
@@ -1625,6 +1701,7 @@ public class GregEntity extends PathfinderMob {
                 this.inventory.setItem(i, prevMain);
                 this.inventory.setChanged();
                 this.equipment.setItem(4, rodCopy);
+                syncSafeFoodCount();
                 return true;
             }
         }
@@ -2342,7 +2419,12 @@ public class GregEntity extends PathfinderMob {
         if (this.mineLavaWarnCooldown > 0) this.mineLavaWarnCooldown--;
         if (this.mineValuableWarnCooldown > 0) this.mineValuableWarnCooldown--;
         if (this.mineTunnelCommentCooldown > 0) this.mineTunnelCommentCooldown--;
+        if (this.huntAttackCooldown > 0) this.huntAttackCooldown--;
+        if (this.huntLootWaitTicks > 0) this.huntLootWaitTicks--;
+        if (this.huntBerryCommentCooldown > 0) this.huntBerryCommentCooldown--;
         if (this.torchPlaceCooldown > 0) this.torchPlaceCooldown--;
+        if (this.torchCraftCooldown > 0) this.torchCraftCooldown--;
+        if (this.mineAtmoCooldown > 0) this.mineAtmoCooldown--;
         if (this.torchEmptyWarnCooldown > 0) this.torchEmptyWarnCooldown--;
         if (this.torchCommentCooldown > 0) this.torchCommentCooldown--;
         if (this.repeatResetTicks > 0) {
@@ -2503,6 +2585,13 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
+        if (this.mode == Mode.HUNT_FOOD) {
+            if (!inCombat) {
+                tickHuntFood(owner);
+            }
+            return;
+        }
+
         if (this.mode == Mode.GO_HOME) {
             if (!inCombat) {
                 tickGoHome(owner);
@@ -2513,6 +2602,11 @@ public class GregEntity extends PathfinderMob {
         if (this.mode == Mode.DELIVERING) {
             if (!inCombat) {
                 tickDelivering(owner);
+                if (this.mineResumePending && this.mode != Mode.DELIVERING) {
+                    this.mineResumePending = false;
+                    this.oreTargetAmount = 0;
+                    this.oresCollected = 0;
+                }
             }
             return;
         }
@@ -3023,7 +3117,7 @@ public class GregEntity extends PathfinderMob {
     }
 
     private boolean hasClearCastLine(BlockPos standPos, BlockPos waterPos) {
-        Vec3 eye = new Vec3(standPos.getX() + 0.5, standPos.getY() + 1.6, standPos.getZ() + 0.5);
+        Vec3 eye = new Vec3(standPos.getX() + 0.5, standPos.getY() + this.getEyeHeight(), standPos.getZ() + 0.5);
         Vec3 target = new Vec3(waterPos.getX() + 0.5, waterPos.getY() + 0.9, waterPos.getZ() + 0.5);
         BlockHitResult hit = this.level().clip(new ClipContext(
                 eye,
@@ -3121,6 +3215,14 @@ public class GregEntity extends PathfinderMob {
             }
 
             Container chest = getContainerAt(this.linkedChestPos);
+            if (chest == null && !this.level().hasChunkAt(this.linkedChestPos)) {
+                NavStatus farStatus = navigateTowardTarget(this.linkedChestPos, 2, 1.2);
+                if (farStatus == NavStatus.BLOCKED) {
+                    chat(owner, GregSpeech.deliverBlockedChest());
+                    this.mode = Mode.FOLLOW;
+                }
+                return;
+            }
             if (chest == null) {
                 chat(owner, GregSpeech.chestNotFound());
                 this.linkedChestPos = null;
@@ -3146,8 +3248,17 @@ public class GregEntity extends PathfinderMob {
             int left = transferLootToContainer(chest);
             if (left > 0) {
                 chat(owner, GregSpeech.deliverToChestFull());
+                if (this.mineResumePending) {
+                    this.mineResumePending = false;
+                    this.oreTargetAmount = 0;
+                    this.oresCollected = 0;
+                }
             } else {
                 this.taskCollectedItems.clear();
+                if (this.mineResumePending) {
+                    resumeMiningAfterDelivery(owner);
+                    return;
+                }
                 chat(owner, GregSpeech.deliverToChestDone());
             }
             if (!runQueuedTaskIfAny(owner)) {
@@ -3435,6 +3546,210 @@ public class GregEntity extends PathfinderMob {
         finishTaskWithDelivery(owner, finalMsg);
     }
 
+    // =========================================================================
+    // ШАХТЁР v3: РЕЙС НА РАЗГРУЗКУ, КРАФТ ФАКЕЛОВ, АТМОСФЕРА
+    // =========================================================================
+
+    private void onMineInventoryFull(Player owner) {
+        int remaining = this.oreTargetAmount - this.oresCollected;
+        boolean chestOk = this.linkedChestPos != null
+                && this.level().hasChunkAt(this.linkedChestPos)
+                && getContainerAt(this.linkedChestPos) != null
+                && this.distanceToSqr(Vec3.atCenterOf(this.linkedChestPos)) <= 6400.0;
+        if (remaining <= 0 || !chestOk || this.mineTripCount >= 6) {
+            finishMining(owner, GregSpeech.mineInvFull(this.oresCollected));
+            return;
+        }
+        this.resumeFilter = this.currentOreFilter;
+        this.resumeTarget = this.oreTargetAmount;
+        this.resumeCollected = this.oresCollected;
+        this.resumeStyle = this.mineStyle;
+        this.resumeTunnelActive = this.tunnelActive;
+        this.resumeDir = this.mineDir;
+        this.resumeCursor = (this.tunnelActive && this.tunnelCursor != null)
+                ? this.tunnelCursor.immutable()
+                : this.blockPosition().immutable();
+        this.resumeSteps = this.tunnelStepsDug;
+        this.resumeAtmoFlags = this.mineAtmoFlags;
+        this.resumeTrips = this.mineTripCount + 1;
+
+        clearMiningState();
+        resetNavigationState();
+        this.mineResumePending = true;
+        this.activeDeliveryTarget = DeliveryMode.TO_CHEST;
+        this.awaitingDeliveryChoice = false;
+        this.mode = Mode.DELIVERING;
+        chat(owner, GregSpeech.mineResupplyStart(this.resumeCollected));
+    }
+
+    private void resumeMiningAfterDelivery(Player owner) {
+        this.mineResumePending = false;
+        if (!startMiningOre(this.resumeTarget, this.resumeFilter, this.resumeStyle, this.resumeDir)) {
+            chat(owner, GregSpeech.minePickaxeBrokenPartial(this.resumeCollected));
+            this.mode = Mode.FOLLOW;
+            return;
+        }
+        this.oreTargetAmount = this.resumeTarget;
+        this.oresCollected = this.resumeCollected;
+        this.mineTripCount = this.resumeTrips;
+        this.mineAtmoFlags = this.resumeAtmoFlags;
+        this.mineStyle = this.resumeStyle;
+        this.mineDir = this.resumeDir;
+        this.tunnelActive = this.resumeTunnelActive;
+        this.tunnelCursor = this.resumeCursor;
+        this.tunnelStepsDug = this.resumeSteps;
+        this.mineReturnPos = this.resumeCursor;
+        this.mineReturnTicks = 0;
+        chat(owner, GregSpeech.mineResupplyBack());
+    }
+
+    private boolean canStackIntoExisting(Item item, int count) {
+        int space = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.is(item)) {
+                space += st.getMaxStackSize() - st.getCount();
+                if (space >= count) return true;
+            }
+        }
+        return false;
+    }
+
+    private int countEmptyBackpackSlots() {
+        int empty = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            if (this.inventory.getItem(i).isEmpty()) empty++;
+        }
+        return empty;
+    }
+
+    private boolean craftTorchBatch() {
+        int coalSlot = -1;
+        int stickSlot = -1;
+        int plankSlot = -1;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty()) continue;
+            if (coalSlot == -1 && (st.is(Items.COAL) || st.is(Items.CHARCOAL))) coalSlot = i;
+            else if (stickSlot == -1 && st.is(Items.STICK)) stickSlot = i;
+            else if (plankSlot == -1 && st.is(ItemTags.PLANKS) && st.getCount() >= 2) plankSlot = i;
+        }
+        if (coalSlot == -1) return false;
+        if (stickSlot == -1 && plankSlot == -1) return false;
+
+        int freedSlots = (this.inventory.getItem(coalSlot).getCount() == 1 ? 1 : 0);
+        int emptySlots = countEmptyBackpackSlots();
+        if (stickSlot != -1) {
+            freedSlots += (this.inventory.getItem(stickSlot).getCount() == 1 ? 1 : 0);
+            int needed = canStackIntoExisting(Items.TORCH, 4) ? 0 : 1;
+            if (emptySlots + freedSlots < needed) return false;
+            this.inventory.getItem(stickSlot).shrink(1);
+        } else {
+            freedSlots += (this.inventory.getItem(plankSlot).getCount() == 2 ? 1 : 0);
+            int needed = (canStackIntoExisting(Items.TORCH, 4) ? 0 : 1)
+                    + (canStackIntoExisting(Items.STICK, 3) ? 0 : 1);
+            if (emptySlots + freedSlots < needed) return false;
+            this.inventory.getItem(plankSlot).shrink(2);
+            ItemStack spare = this.inventory.addItem(new ItemStack(Items.STICK, 3));
+            if (!spare.isEmpty()) this.spawnAtLocation(spare);
+        }
+        this.inventory.getItem(coalSlot).shrink(1);
+        ItemStack rem = this.inventory.addItem(new ItemStack(Items.TORCH, 4));
+        if (!rem.isEmpty()) this.spawnAtLocation(rem);
+        this.inventory.setChanged();
+        return true;
+    }
+
+    private boolean tryCraftTorches(Player owner) {
+        if (this.torchCraftCooldown > 0) return false;
+        boolean crafted = craftTorchBatch();
+        if (crafted) {
+            craftTorchBatch();
+            this.playSound(SoundEvents.WOOD_PLACE, 0.6f, 1.2f);
+            this.swing(InteractionHand.OFF_HAND);
+            syncSafeFoodCount();
+            chat(owner, GregSpeech.torchesCrafted());
+            this.torchCraftCooldown = 60;
+            return true;
+        }
+        this.torchCraftCooldown = 100;
+        return false;
+    }
+
+    private void sayAtmo(Player owner, String line, int flag, int cooldown) {
+        this.mineAtmoFlags |= flag;
+        this.mineAtmoCooldown = cooldown;
+        chat(owner, line);
+    }
+
+    private void tickMineAtmosphere(Player owner) {
+        if (owner == null || this.mineAtmoCooldown > 0 || this.tickCount % 60 != 0) return;
+        Level lvl = this.level();
+        BlockPos pos = this.blockPosition();
+        int y = pos.getY();
+        if (lvl.canSeeSky(pos)) return;
+
+        // Редкие находки рядом: спавнер, геода, древний город
+        boolean wantSpawner = (this.mineAtmoFlags & ATMO_SPAWNER) == 0;
+        boolean wantGeode = (this.mineAtmoFlags & ATMO_GEODE) == 0;
+        boolean wantAncient = (this.mineAtmoFlags & ATMO_ANCIENT) == 0;
+        if (wantSpawner || wantGeode || wantAncient) {
+            boolean spawner = false;
+            boolean geode = false;
+            boolean ancient = false;
+            for (int dx = -6; dx <= 6; dx++) {
+                for (int dz = -6; dz <= 6; dz++) {
+                    for (int dy = -4; dy <= 4; dy++) {
+                        Block b = lvl.getBlockState(pos.offset(dx, dy, dz)).getBlock();
+                        if (b == Blocks.SPAWNER) spawner = true;
+                        else if (b == Blocks.BUDDING_AMETHYST || b == Blocks.AMETHYST_CLUSTER) geode = true;
+                        else if (b == Blocks.REINFORCED_DEEPSLATE || b == Blocks.SCULK_SHRIEKER
+                                || b == Blocks.SCULK_CATALYST) ancient = true;
+                    }
+                }
+            }
+            if (ancient && wantAncient) {
+                sayAtmo(owner, GregSpeech.mineAtmoAncientCity(), ATMO_ANCIENT, 400);
+                return;
+            }
+            if (spawner && wantSpawner) {
+                sayAtmo(owner, GregSpeech.mineAtmoSpawner(), ATMO_SPAWNER, 400);
+                return;
+            }
+            if (geode && wantGeode) {
+                sayAtmo(owner, GregSpeech.mineAtmoGeode(), ATMO_GEODE, 400);
+                return;
+            }
+        }
+
+        // Глубина и биом
+        String biome = lvl.getBiome(pos).unwrapKey().map(k -> k.location().getPath()).orElse("");
+        if ("deep_dark".equals(biome) && (this.mineAtmoFlags & ATMO_DEEPDARK) == 0) {
+            sayAtmo(owner, GregSpeech.mineAtmoDeepDark(), ATMO_DEEPDARK, 1200);
+            return;
+        }
+        if (lvl.dimension() == Level.OVERWORLD && y <= -50 && (this.mineAtmoFlags & ATMO_BEDROCK) == 0) {
+            sayAtmo(owner, GregSpeech.mineAtmoBedrock(), ATMO_BEDROCK, 1200);
+            return;
+        }
+        if (lvl.dimension() == Level.OVERWORLD && y < 0 && (this.mineAtmoFlags & ATMO_DEEPSLATE) == 0) {
+            sayAtmo(owner, GregSpeech.mineAtmoDeepslate(), ATMO_DEEPSLATE, 1200);
+            return;
+        }
+
+        // Погода и время суток наверху (редко, только в Верхнем мире)
+        if (lvl.dimension() == Level.OVERWORLD && y < 50 && this.random.nextFloat() < 0.35f) {
+            long dayTime = lvl.getDayTime() % 24000L;
+            if (lvl.isThundering() && (this.mineAtmoFlags & ATMO_STORM) == 0) {
+                sayAtmo(owner, GregSpeech.mineAtmoStorm(), ATMO_STORM, 2400);
+            } else if (lvl.isRaining() && !lvl.isThundering() && (this.mineAtmoFlags & ATMO_RAIN) == 0) {
+                sayAtmo(owner, GregSpeech.mineAtmoRain(), ATMO_RAIN, 2400);
+            } else if (dayTime >= 13000L && dayTime <= 23000L && (this.mineAtmoFlags & ATMO_NIGHT) == 0) {
+                sayAtmo(owner, GregSpeech.mineAtmoNight(), ATMO_NIGHT, 2400);
+            }
+        }
+    }
+
     private void finishMining(Player owner, String message) {
         if (this.oresCollected > 0) {
             addTrait(RelationshipTrait.RELIABLE, 1);
@@ -3445,6 +3760,325 @@ public class GregEntity extends PathfinderMob {
         this.oresCollected = 0;
         this.failedTargetsInRow = 0;
         finishTaskWithDelivery(owner, message);
+    }
+
+    // =========================================================================
+    // ДОБЫЧА ЕДЫ / ОХОТА (HUNT_FOOD): ЖИВОТНЫЕ + ЯГОДЫ
+    // =========================================================================
+
+    public void startHuntingFood(int amount) {
+        ensureHuntWeaponEquipped();
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearMiningState();
+        clearHuntingState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.failedTargetsInRow = 0;
+        this.foodTargetAmount = Math.max(1, amount);
+        this.foodCollected = 0;
+        this.taskCollectedItems.clear();
+        this.searchCooldown = 0;
+        this.mode = Mode.HUNT_FOOD;
+        this.setTarget(null);
+    }
+
+    private void clearHuntingState() {
+        this.currentPreyUuid = null;
+        this.currentBerryPos = null;
+        this.huntLootWaitTicks = 0;
+        this.huntStaleTicks = 0;
+        this.unreachablePrey.clear();
+        this.unreachableDrops.clear();
+    }
+
+    private void ensureHuntWeaponEquipped() {
+        Item held = this.getMainHandItem().getItem();
+        if (held instanceof SwordItem || held instanceof AxeItem) {
+            return;
+        }
+        int bestSlot = -1;
+        int bestScore = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty()) continue;
+            int score = 0;
+            if (st.getItem() instanceof SwordItem) score = 2;
+            else if (st.getItem() instanceof AxeItem) score = 1;
+            if (score > bestScore) {
+                bestScore = score;
+                bestSlot = i;
+            }
+        }
+        if (bestSlot == -1) return;
+        ItemStack prevMain = this.equipment.getItem(4).copy();
+        ItemStack weaponCopy = this.inventory.getItem(bestSlot).copy();
+        this.inventory.setItem(bestSlot, prevMain);
+        this.inventory.setChanged();
+        this.equipment.setItem(4, weaponCopy);
+        syncSafeFoodCount();
+    }
+
+    private boolean isHuntLootStack(ItemStack st) {
+        if (st.isEmpty()) return false;
+        if (st.get(DataComponents.FOOD) != null && !isHarmfulFood(st)) return true;
+        return st.is(Items.LEATHER) || st.is(Items.FEATHER) || st.is(ItemTags.WOOL);
+    }
+
+    private boolean isValidHuntPrey(Animal a) {
+        if (a == null || !a.isAlive() || a.isBaby() || a.hasCustomName() || a.isLeashed()) {
+            return false;
+        }
+        if (this.unreachablePrey.contains(a.getUUID())) {
+            return false;
+        }
+        if (a instanceof MushroomCow) return false;
+        return a instanceof Cow || a instanceof Pig || a instanceof Sheep
+                || a instanceof Chicken || a instanceof Rabbit;
+    }
+
+    private Animal findNearestPrey(Player owner) {
+        List<Animal> near = this.level().getEntitiesOfClass(
+                Animal.class,
+                this.getBoundingBox().inflate(20.0),
+                this::isValidHuntPrey
+        );
+        if (!near.isEmpty()) {
+            near.sort(Comparator.comparingDouble(this::distanceToSqr));
+            return near.get(0);
+        }
+        List<Animal> far = this.level().getEntitiesOfClass(
+                Animal.class,
+                this.getBoundingBox().inflate(36.0),
+                this::isValidHuntPrey
+        );
+        if (!far.isEmpty()) {
+            far.sort(Comparator.comparingDouble(this::distanceToSqr));
+            return far.get(0);
+        }
+        if (owner != null && owner.level() == this.level()) {
+            List<Animal> nearOwner = this.level().getEntitiesOfClass(
+                    Animal.class,
+                    owner.getBoundingBox().inflate(20.0),
+                    this::isValidHuntPrey
+            );
+            if (!nearOwner.isEmpty()) {
+                nearOwner.sort(Comparator.comparingDouble(this::distanceToSqr));
+                return nearOwner.get(0);
+            }
+        }
+        return null;
+    }
+
+    private BlockPos findNearestBerryBush() {
+        BlockPos origin = this.blockPosition();
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = -14; dx <= 14; dx++) {
+            for (int dz = -14; dz <= 14; dz++) {
+                for (int dy = -4; dy <= 4; dy++) {
+                    BlockPos p = origin.offset(dx, dy, dz);
+                    if (isBlacklisted(p)) continue;
+                    BlockState st = this.level().getBlockState(p);
+                    if (st.is(Blocks.SWEET_BERRY_BUSH)
+                            && st.hasProperty(SweetBerryBushBlock.AGE)
+                            && st.getValue(SweetBerryBushBlock.AGE) >= 2) {
+                        double d = p.distSqr(origin);
+                        if (d < bestDistSq) {
+                            bestDistSq = d;
+                            best = p.immutable();
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private void finishHunting(Player owner, String message) {
+        if (this.foodCollected > 0) {
+            addTrait(RelationshipTrait.RELIABLE, 1);
+        }
+        clearHuntingState();
+        resetNavigationState();
+        this.foodTargetAmount = 0;
+        this.foodCollected = 0;
+        this.failedTargetsInRow = 0;
+        finishTaskWithDelivery(owner, message);
+    }
+
+    private void tickHuntFood(Player owner) {
+        if (this.searchCooldown > 0) this.searchCooldown--;
+
+        if (this.foodCollected >= this.foodTargetAmount) {
+            finishHunting(owner, GregSpeech.huntDone(this.foodCollected));
+            return;
+        }
+
+        // A. Подбираем выпавшую еду и дроп животных в радиусе 12 блоков
+        List<ItemEntity> drops = this.level().getEntitiesOfClass(
+                ItemEntity.class,
+                this.getBoundingBox().inflate(12.0),
+                e -> e.isAlive() && !this.unreachableDrops.contains(e.getUUID()) && isHuntLootStack(e.getItem())
+        );
+        if (!drops.isEmpty()) {
+            drops.sort(Comparator.comparingDouble(this::distanceToSqr));
+            ItemEntity item = drops.get(0);
+            if (this.distanceToSqr(item) > 6.25) {
+                NavStatus dropStatus = navigateTowardTarget(item.blockPosition(), 1, 1.3);
+                if (dropStatus == NavStatus.BLOCKED) {
+                    this.unreachableDrops.add(item.getUUID());
+                    resetNavigationState();
+                }
+                return;
+            }
+            this.getNavigation().stop();
+            ItemStack st = item.getItem().copy();
+            int beforeCount = st.getCount();
+            boolean isEdible = st.get(DataComponents.FOOD) != null && !isHarmfulFood(st);
+            this.taskCollectedItems.add(st.getItem());
+            ItemStack rem = this.inventory.addItem(st);
+            int picked = beforeCount - rem.getCount();
+            if (rem.isEmpty()) {
+                item.discard();
+            } else {
+                item.setItem(rem);
+            }
+            syncSafeFoodCount();
+            if (picked > 0) {
+                this.playSound(SoundEvents.ITEM_PICKUP, 0.7f, 1.0f);
+                if (isEdible) {
+                    this.foodCollected += picked;
+                    this.foodHuntedTotal += picked;
+                }
+            }
+            if (!rem.isEmpty()) {
+                finishHunting(owner, GregSpeech.huntInvFull(this.foodCollected));
+                return;
+            }
+            if (this.foodCollected >= this.foodTargetAmount) {
+                finishHunting(owner, GregSpeech.huntDone(this.foodCollected));
+            }
+            return;
+        }
+
+        if (this.huntLootWaitTicks > 0) {
+            this.getNavigation().stop();
+            return;
+        }
+
+        // B. Сбор спелых ягод, если выбрали куст
+        if (this.currentBerryPos != null) {
+            BlockState st = this.level().getBlockState(this.currentBerryPos);
+            if (!st.is(Blocks.SWEET_BERRY_BUSH)
+                    || !st.hasProperty(SweetBerryBushBlock.AGE)
+                    || st.getValue(SweetBerryBushBlock.AGE) < 2) {
+                this.currentBerryPos = null;
+            } else {
+                double distSq = this.distanceToSqr(Vec3.atCenterOf(this.currentBerryPos));
+                if (distSq > 9.0) {
+                    NavStatus status = navigateTowardTarget(this.currentBerryPos, 1, 1.25);
+                    if (status == NavStatus.BLOCKED) {
+                        blacklistBlock(this.currentBerryPos);
+                        this.currentBerryPos = null;
+                    }
+                    return;
+                }
+                this.getNavigation().stop();
+                int age = st.getValue(SweetBerryBushBlock.AGE);
+                int berries = (age >= 3 ? 2 : 1) + this.random.nextInt(2);
+                this.level().setBlock(this.currentBerryPos, st.setValue(SweetBerryBushBlock.AGE, 1), 2);
+                this.swing(InteractionHand.MAIN_HAND);
+                this.playSound(SoundEvents.SWEET_BERRY_BUSH_PICK_BERRIES, 0.8f, 1.0f);
+                ItemStack berryStack = new ItemStack(Items.SWEET_BERRIES, berries);
+                this.taskCollectedItems.add(Items.SWEET_BERRIES);
+                ItemStack rem = this.inventory.addItem(berryStack);
+                int picked = berries - rem.getCount();
+                if (!rem.isEmpty()) {
+                    this.spawnAtLocation(rem);
+                }
+                syncSafeFoodCount();
+                this.foodCollected += picked;
+                this.foodHuntedTotal += picked;
+                if (this.huntBerryCommentCooldown <= 0) {
+                    chat(owner, GregSpeech.huntBerries());
+                    this.huntBerryCommentCooldown = 600;
+                }
+                this.currentBerryPos = null;
+                if (!rem.isEmpty()) {
+                    finishHunting(owner, GregSpeech.huntInvFull(this.foodCollected));
+                } else if (this.foodCollected >= this.foodTargetAmount) {
+                    finishHunting(owner, GregSpeech.huntDone(this.foodCollected));
+                }
+                return;
+            }
+        }
+
+        // C. Поиск и охота на безопасных животных
+        Animal prey = null;
+        if (this.currentPreyUuid != null && this.level() instanceof ServerLevel sl) {
+            Entity e = sl.getEntity(this.currentPreyUuid);
+            if (e instanceof Animal a && isValidHuntPrey(a)) {
+                prey = a;
+            } else {
+                this.currentPreyUuid = null;
+                this.huntStaleTicks = 0;
+            }
+        }
+
+        if (prey == null) {
+            if (this.searchCooldown > 0) return;
+            prey = findNearestPrey(owner);
+            if (prey != null) {
+                this.currentPreyUuid = prey.getUUID();
+                this.huntStaleTicks = 0;
+                resetNavigationState();
+                this.searchCooldown = 10;
+            } else {
+                BlockPos berry = findNearestBerryBush();
+                if (berry != null) {
+                    this.currentBerryPos = berry;
+                    resetNavigationState();
+                    this.searchCooldown = 10;
+                    return;
+                }
+                if (this.foodCollected > 0) {
+                    finishHunting(owner, GregSpeech.huntPartial(this.foodCollected));
+                } else {
+                    chat(owner, GregSpeech.huntNoPrey());
+                    this.mode = Mode.FOLLOW;
+                }
+                return;
+            }
+        }
+
+        double preyDistSq = this.distanceToSqr(prey);
+        if (preyDistSq > 6.25) {
+            NavStatus status = navigateTowardTarget(prey.blockPosition(), 1, 1.3);
+            this.huntStaleTicks++;
+            if (status == NavStatus.BLOCKED || this.huntStaleTicks > 240) {
+                this.unreachablePrey.add(prey.getUUID());
+                this.currentPreyUuid = null;
+                this.huntStaleTicks = 0;
+                resetNavigationState();
+                this.searchCooldown = 4;
+            }
+            return;
+        }
+
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(prey);
+        if (this.huntAttackCooldown <= 0) {
+            this.swing(InteractionHand.MAIN_HAND);
+            this.doHurtTarget(prey);
+            this.huntAttackCooldown = 14;
+            this.huntStaleTicks = 0;
+            if (!prey.isAlive() || prey.isDeadOrDying()) {
+                this.currentPreyUuid = null;
+                this.huntLootWaitTicks = 10;
+                this.searchCooldown = 0;
+            }
+        }
     }
 
     // =========================================================================
@@ -3875,7 +4509,7 @@ public class GregEntity extends PathfinderMob {
                 this.searchCooldown = 0;
 
                 if (inventoryFull) {
-                    finishMining(owner, GregSpeech.mineInvFull(this.oresCollected));
+                    onMineInventoryFull(owner);
                 } else if (!(this.getMainHandItem().getItem() instanceof PickaxeItem) && !ensurePickaxeEquipped()) {
                     finishMining(owner, GregSpeech.minePickaxeBrokenPartial(this.oresCollected));
                 }
@@ -3885,6 +4519,27 @@ public class GregEntity extends PathfinderMob {
 
     private void tickMineOre(Player owner) {
         if (this.searchCooldown > 0) this.searchCooldown--;
+        tickMineAtmosphere(owner);
+
+        // Возврат в забой после разгрузки в сундук
+        if (this.mineReturnPos != null) {
+            this.mineReturnTicks++;
+            double retDistSq = this.distanceToSqr(Vec3.atCenterOf(this.mineReturnPos));
+            boolean giveUp = this.mineReturnTicks > 1200;
+            if (retDistSq > 9.0 && !giveUp) {
+                NavStatus retStatus = navigateTowardTarget(this.mineReturnPos, 2, 1.2);
+                if (retStatus != NavStatus.BLOCKED) {
+                    return;
+                }
+                giveUp = true;
+            }
+            if (giveUp && retDistSq > 9.0 && this.tunnelActive) {
+                this.tunnelCursor = this.blockPosition().immutable();
+            }
+            this.mineReturnPos = null;
+            this.mineReturnTicks = 0;
+            resetNavigationState();
+        }
 
         if (this.oresCollected >= this.oreTargetAmount) {
             finishMining(owner, GregSpeech.mineDone(this.oresCollected));
@@ -4202,10 +4857,10 @@ public class GregEntity extends PathfinderMob {
                 resetNavigationState();
                 this.searchCooldown = 0;
 
-                if (inventoryFull) {
-                    finishMining(owner, GregSpeech.mineInvFull(this.oresCollected));
-                } else if (this.oresCollected >= this.oreTargetAmount) {
+                if (this.oresCollected >= this.oreTargetAmount) {
                     finishMining(owner, GregSpeech.mineDone(this.oresCollected));
+                } else if (inventoryFull) {
+                    onMineInventoryFull(owner);
                 } else if (!(this.getMainHandItem().getItem() instanceof PickaxeItem) && !ensurePickaxeEquipped()) {
                     finishMining(owner, GregSpeech.minePickaxeBrokenPartial(this.oresCollected));
                 }
@@ -4634,6 +5289,10 @@ public class GregEntity extends PathfinderMob {
         }
 
         if (invSlot == -1 && !useOffhand) {
+            if (tryCraftTorches(owner)) {
+                this.torchPlaceCooldown = 10;
+                return;
+            }
             if ((!level.canSeeSky(feetPos) || this.mode == Mode.MINE_ORE) && this.torchEmptyWarnCooldown <= 0) {
                 chat(owner, GregSpeech.torchesEmpty());
                 this.torchEmptyWarnCooldown = 2000;
@@ -4757,6 +5416,11 @@ public class GregEntity extends PathfinderMob {
                 }
                 return true;
             }
+            case HUNT_FOOD -> {
+                startHuntingFood(next.amount());
+                chat(owner, GregSpeech.huntStart(next.amount(), tier));
+                return true;
+            }
             case MINE_ORE -> {
                 OreFilter filter = OreFilter.fromName(next.textA());
                 MineStyle style = MineStyle.fromName(next.textB());
@@ -4857,6 +5521,7 @@ public class GregEntity extends PathfinderMob {
         }
         target.setChanged();
         this.inventory.setChanged();
+        syncSafeFoodCount();
         return remainingStacks;
     }
 
@@ -4896,6 +5561,7 @@ public class GregEntity extends PathfinderMob {
             }
         }
         this.inventory.setChanged();
+        syncSafeFoodCount();
         return remainingStacks;
     }
 
@@ -5096,6 +5762,7 @@ public class GregEntity extends PathfinderMob {
         tag.putInt("StatTrees", this.treesChoppedTotal);
         tag.putInt("StatMobs", this.mobsKilledTotal);
         tag.putInt("StatFish", this.fishCaughtTotal);
+        tag.putInt("StatFood", this.foodHuntedTotal);
         tag.putInt("StatOres", this.oresMinedTotal);
         tag.putBoolean("GregAutoTorches", this.autoTorchesEnabled);
         tag.putInt("StatOwnerHits", this.ownerHitsCount);
@@ -5137,7 +5804,7 @@ public class GregEntity extends PathfinderMob {
             try {
                 Mode loaded = Mode.valueOf(tag.getString("GregMode"));
                 this.mode = (loaded == Mode.CHOP_WOOD || loaded == Mode.DELIVERING || loaded == Mode.FISH
-                        || loaded == Mode.MINE_ORE || loaded == Mode.GO_HOME
+                        || loaded == Mode.HUNT_FOOD || loaded == Mode.MINE_ORE || loaded == Mode.GO_HOME
                         || loaded == Mode.GO_CONTEXT_POS || loaded == Mode.PICKUP_ITEM)
                         ? Mode.FOLLOW
                         : loaded;
@@ -5167,6 +5834,7 @@ public class GregEntity extends PathfinderMob {
         this.treesChoppedTotal = tag.getInt("StatTrees");
         this.mobsKilledTotal = tag.getInt("StatMobs");
         this.fishCaughtTotal = tag.getInt("StatFish");
+        this.foodHuntedTotal = tag.getInt("StatFood");
         this.oresMinedTotal = tag.getInt("StatOres");
         this.autoTorchesEnabled = !tag.contains("GregAutoTorches") || tag.getBoolean("GregAutoTorches");
         this.ownerHitsCount = tag.getInt("StatOwnerHits");

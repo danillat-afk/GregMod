@@ -60,6 +60,7 @@ public class GregDialogueEngine {
         OFFER_GUARD,
         OFFER_FOLLOW,
         OFFER_FISH,
+        OFFER_HUNT_FOOD,
         OFFER_MINE_ORE,
         OFFER_GO_HOME,
         TELLING_JOKES,
@@ -123,6 +124,7 @@ public class GregDialogueEngine {
     public static String buildRiskForecast(GregEntity greg, GregCommandParser.Action action) {
         if (action != GregCommandParser.Action.CHOP_WOOD
                 && action != GregCommandParser.Action.FISH
+                && action != GregCommandParser.Action.HUNT_FOOD
                 && action != GregCommandParser.Action.MINE_ORE
                 && action != GregCommandParser.Action.GUARD) {
             return "";
@@ -162,6 +164,7 @@ public class GregDialogueEngine {
                 || action == GregCommandParser.Action.PRONOUN_ATTACK;
         boolean isRiskyWork = action == GregCommandParser.Action.CHOP_WOOD
                 || action == GregCommandParser.Action.FISH
+                || action == GregCommandParser.Action.HUNT_FOOD
                 || action == GregCommandParser.Action.MINE_ORE;
         if (!isCombat && !isRiskyWork) {
             return false;
@@ -420,6 +423,11 @@ public class GregDialogueEngine {
                     }
                     case "mine" -> {
                         if (greg.getMode() == GregEntity.Mode.MINE_ORE) {
+                            greg.setMode(GregEntity.Mode.FOLLOW);
+                        }
+                    }
+                    case "hunt" -> {
+                        if (greg.getMode() == GregEntity.Mode.HUNT_FOOD) {
                             greg.setMode(GregEntity.Mode.FOLLOW);
                         }
                     }
@@ -782,6 +790,20 @@ public class GregDialogueEngine {
                     } else {
                         greg.chatToOwner(player, GregSpeech.fishNoRod());
                     }
+                    return true;
+                }
+                if (fu == GregCommandParser.FollowUp.NO) {
+                    greg.setPendingTopic(PendingTopic.NONE);
+                    greg.chatToOwner(player, GregSpeech.followUpDecline());
+                    return true;
+                }
+            }
+            case OFFER_HUNT_FOOD -> {
+                if (fu == GregCommandParser.FollowUp.YES) {
+                    greg.setPendingTopic(PendingTopic.NONE);
+                    if (checkStrikeBlock(greg, player)) return true;
+                    greg.startHuntingFood(10);
+                    greg.chatToOwner(player, GregSpeech.huntStart(10, tier));
                     return true;
                 }
                 if (fu == GregCommandParser.FollowUp.NO) {
@@ -1296,6 +1318,18 @@ public class GregDialogueEngine {
             greg.setPendingTopic(PendingTopic.OFFER_GO_HOME);
             greg.openChatSession(400);
             greg.chatToOwner(owner, GregSpeech.proactiveOfferHome());
+            return true;
+        }
+        if (!greg.level().canSeeSky(greg.blockPosition()) && greg.blockPosition().getY() < 50 && greg.hasPickaxe()) {
+            greg.setPendingTopic(PendingTopic.OFFER_MINE_ORE);
+            greg.openChatSession(400);
+            greg.chatToOwner(owner, GregSpeech.proactiveOfferMine());
+            return true;
+        }
+        if (!isNight && (owner.getFoodData().getFoodLevel() <= 10 || !greg.hasSafeFoodInBackpack()) && greg.getRandom().nextBoolean()) {
+            greg.setPendingTopic(PendingTopic.OFFER_HUNT_FOOD);
+            greg.openChatSession(400);
+            greg.chatToOwner(owner, GregSpeech.proactiveOfferHunt());
             return true;
         }
         if ((greg.level().isRaining() || greg.hasFishingRod()) && greg.getRandom().nextBoolean()) {
