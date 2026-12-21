@@ -588,6 +588,20 @@ public class GregSpeech {
             "Ох, ебашит молниями... Может, под крышу свалим?"
     };
 
+    private static final String[] AMBIENT_RAIN_INDOORS = {
+            "Хорошо хоть под крышей сидим, а то там пиздец льёт.",
+            "Слышишь, как по крыше долбит? Заебись, что мы в сухом месте.",
+            "На улице ливень, а нам тут по кайфу — сухо и уютно.",
+            "Пусть там хоть потоп, я под крышей как барин сижу."
+    };
+
+    private static final String[] AMBIENT_THUNDER_INDOORS = {
+            "Ого, как снаружи жахнуло! Хорошо хоть мы под крышей, а не в поле.",
+            "Там молнии ебашат по всей округе, а у нас тут сухо — кайф.",
+            "Слышь, гроза разыгралась нехило. Хорошо, что не выперлись наружу.",
+            "Ебать там гремит за окном... Посидим пока под крышей, ну его нахуй."
+    };
+
     private static final String[] AMBIENT_CAVE = {
             "О, пещера. Темно, сыро, и щас точно крипер с потолка ёбнется.",
             "Спустились под землю. Надеюсь, ты факелы не дома забыл?",
@@ -2325,6 +2339,12 @@ public class GregSpeech {
             "Закинь хоть палок или факелов, а то я как слепой крот тыкаюсь!"
     };
 
+    private static final String[] TORCH_CANNOT_PLACE = {
+            "Некуда тут факел воткнуть, бро — вода или пустота вокруг.",
+            "Я пытался, но на этот воздух факел не цепляется. Выйди на нормальный блок.",
+            "Ни стенки, ни пола под факел. Подожди, вылезу — тогда подсвечу."
+    };
+
     private static final String[] MINE_RESUPPLY_START = {
             "Рюкзак забит до упора ({amount} шт.), слетаю в сундук разгрузиться — минутку!",
             "Карманы трещат ({amount} шт.). Схожу скину добычу в сундук и вернусь за новой.",
@@ -2507,6 +2527,156 @@ public class GregSpeech {
             "Куст обобрал подчистую. Хоть и колется, сука!"
     };
 
+    private static final String[] WAND_GIVEN = {
+            "Держи «Жезл Грега»! ПКМ по воздуху — меню, по сундуку/печке/кровати — привязка, по земле — зона стройки.",
+            "Выдал тебе Жезл Грега. Теперь я полностью на пульте управления, босс!",
+            "Вот твой жезл. Не потеряй, а то опять руками всё прописывать!"
+    };
+
+    private static final String[] WAND_BOUND_CHEST = {
+            "Привязал сундук ({x}, {y}, {z})! Буду скидывать лут туда.",
+            "Запомнил контейнер ({x}, {y}, {z}). Теперь весь хабар пойдёт по адресу!",
+            "Есть точка разгрузки: X:{x} Y:{y} Z:{z}."
+    };
+
+    private static final String[] WAND_BOUND_FURNACE = {
+            "Привязал печку ({x}, {y}, {z})! Захочешь переплавить или пожарить — жми в меню или пиши.",
+            "Отлично, моя кухня теперь тут ({x}, {y}, {z})!",
+            "Печь отмечена: X:{x} Y:{y} Z:{z}. Жду руду и мясо!"
+    };
+
+    private static final String[] WAND_POINT1 = {
+            "Точка 1 поставлена ({x}, {y}, {z}). Теперь кликни по противоположному углу!",
+            "Первый угол зоны отмечен ({x}, {y}, {z}). Выбирай второй!",
+            "Запомнил угол 1: X:{x} Y:{y} Z:{z}."
+    };
+
+    private static final String[] WAND_POINT2 = {
+            "Зона готова: {w}×{d} (уровень Y={y})! Выбирай задачу в меню жезла или пиши в чат.",
+            "Отмечен прямоугольник {w}×{d} на Y={y}. Можно ровнять, стелить пол или ставить стены!",
+            "Границы заданы: {w}×{d} (пол на Y={y}). Жду приказа, прораб!"
+    };
+
+    private static final String[] WAND_ZONE_TOO_BIG = {
+            "Охуеть размах — {w}×{d}! Максимум 25×25, а то я тут до пенсии строить буду.",
+            "Зона {w}×{d} слишком жирная. Выдели участок не больше 25×25 блоков!"
+    };
+
+    private static final String[] WAND_ZONE_CLEARED = {
+            "Сбросил границы зоны стройки.",
+            "Ок, выделение очищено — выбирай заново, если нужно."
+    };
+
+    private static final String[] SMELT_START = {
+            "Погнал к печке — ща всё переплавлю и пожарю!",
+            "Принято, включаю режим повара-металлурга. Иду к печи!",
+            "Ок, закидываю сырьё в печку и слежу за углём.",
+            "Есть плавка и готовка! Главное — не спалить еду."
+    };
+
+    private static final String[] SMELT_DONE = {
+            "Всё готово! Достал из печки {amount} шт. блестящего результата.",
+            "Плавка окончена — {amount} шт. уже в рюкзаке!",
+            "Забрал {amount} шт. с пылу с жару. Кушай или куй, шеф!",
+            "Смена у печки закрыта: {amount} шт. готово."
+    };
+
+    private static final String[] SMELT_NO_FURNACE = {
+            "Где печка-то, бро? Кликни «Жезлом Грега» по печи, плавильне или коптильне!",
+            "Рядом ни одной печки не нашёл. Поставь её или привяжи жезлом.",
+            "Мне не в чём плавить — хоть костёр бы, блять, поставил. Нужна печь!"
+    };
+
+    private static final String[] SMELT_NOTHING = {
+            "В рюкзаке нечего плавить или жарить — только хлам и воздух.",
+            "Заглянул в карманы, а сырой руды и мяса ноль. Подкинь сначала!",
+            "Печь есть, а сырья нет. Что мне жарить, сапоги?"
+    };
+
+    private static final String[] SMELT_NO_FUEL = {
+            "Топливо кончилось, а печка потухла! Закинь уголь или доски.",
+            "Нечем топить печь, бро. Без огня она не жарит, прикинь!"
+    };
+
+    private static final String[] SMELT_BLOCKED = {
+            "Не могу подойти к печке — проход перекрыт к ебеням.",
+            "Печь вижу, а добраться не выходит. Расчисти дорожку!"
+    };
+
+    private static final String[] NEGATION_SMELT = {
+            "Ладно, отхожу от печки. Пусть само дожаривается.",
+            "Ок, не плавлю. Всё равно жарко там стоять."
+    };
+
+    private static final String[] BUILD_START_FLATTEN = {
+            "Принято! Выравниваю площадку {w}×{d} — лишнее срежу, ямы засыплю.",
+            "Ок, навожу порядок на участке {w}×{d}. Лопата и кирка наготове!",
+            "Погнал ровнять землю ({w}×{d}). Кровати и сундуки не трону, не ссы!"
+    };
+
+    private static final String[] BUILD_START_FLOOR = {
+            "Застилаю пол на участке {w}×{d}. Кидай блоки в рюкзак, если мало!",
+            "Принял, кладу платформу {w}×{d}. Будет ровненько, как под линейку!",
+            "Ща выложу площадку {w}×{d} из твоих блоков!"
+    };
+
+    private static final String[] BUILD_START_WALLS = {
+            "Ставлю стены по периметру {w}×{d} (высота {h}). Начинаю стройку века!",
+            "Погнал огораживать зону {w}×{d} высотой {h}. Бесплатная бригада в деле!",
+            "Принято — периметр {w}×{d}, высота {h}. Криперы сюда не пройдут!"
+    };
+
+    private static final String[] BUILD_DONE = {
+            "Стройка окончена! Обработано блоков: {amount}. Принимай объект, прораб!",
+            "Готово, босс! {amount} блоков поставил/убрал — можно переезжать.",
+            "Закончил участок ({amount} операций). Красота, блять!"
+    };
+
+    private static final String[] BUILD_NO_BLOCKS = {
+            "Кончились стройматериалы! Подкинь булыжника, досок или заборов в рюкзак.",
+            "Не из чего строить, бро — карманы пусты. Закинь блоков!"
+    };
+
+    private static final String[] BUILD_INV_FULL = {
+            "Рюкзак забился мусором со стройки! Разгрузи меня, тогда продолжу.",
+            "Места в карманах ноль — скинь лишнее в сундук."
+    };
+
+    private static final String[] BREAK_LOOKED_START_ONE = {
+            "Вижу эту залупу, щас снесу.",
+            "Окей, сейчас уберу этот лишний блок, не бубни.",
+            "Принял, ломаю ровно эту хрень."
+    };
+
+    private static final String[] BREAK_LOOKED_START_MANY = {
+            "Вижу, что там сверху зависло ({amount} шт.) — щас всё подчищу.",
+            "Окей, сношу остатки ({amount} бл.), чтобы не мозолили глаза.",
+            "Понял-понял, убираю весь этот висячий кусок ({amount} шт.)."
+    };
+
+    private static final String[] BREAK_LOOKED_NOTHING = {
+            "Нихуя не вижу — ни под прицелом, ни сверху рядом. Наведись точнее или подойди ближе.",
+            "Чего сносить-то? В прицеле пусто и над головой ничего не висит.",
+            "Не могу понять, на какой блок ты показываешь. Ткнись взглядом поближе!"
+    };
+
+    private static final String[] CHEST_NOTHING_TO_STORE = {
+            "Запомнил сундук, но скидывать пока нечего — у меня только личные шмотки и жратва.",
+            "Сундук на примете, только в рюкзаке пусто (инструменты и еду не сдам).",
+            "Окей, сундук тот же — но выгружать нечего, один рабочий инвентарь при мне."
+    };
+
+    private static final String[] OWNER_NOTHING_TO_GIVE = {
+            "Мне тебе нечего отдавать — только свои инструменты и жратва при мне.",
+            "Рюкзак пустой по луту, отдавать нечего!",
+            "Режим доставки тебе включён, только сдавать сейчас нехуй."
+    };
+
+    private static final String[] NEGATION_BUILD = {
+            "Ок, сворачиваю стройку. Лопата отдыхает.",
+            "Понял, больше не строю и не ровняю."
+    };
+
     private static final String[] NEGATION_MINE = {
             "Ок, не копаю. Кирка пусть отдохнёт.",
             "Понял, сворачиваю шахту. Выбираемся.",
@@ -2659,6 +2829,8 @@ public class GregSpeech {
     public static String ambientDawn() { return pick("ambientDawn", AMBIENT_DAWN); }
     public static String ambientRain() { return pick("ambientRain", AMBIENT_RAIN); }
     public static String ambientThunder() { return pick("ambientThunder", AMBIENT_THUNDER); }
+    public static String ambientRainIndoors() { return pick("ambientRainIn", AMBIENT_RAIN_INDOORS); }
+    public static String ambientThunderIndoors() { return pick("ambientThunderIn", AMBIENT_THUNDER_INDOORS); }
     public static String ambientCave() { return pick("ambientCave", AMBIENT_CAVE); }
     public static String ambientNether() { return pick("ambientNether", AMBIENT_NETHER); }
     public static String ambientEnd() { return pick("ambientEnd", AMBIENT_END); }
@@ -2720,6 +2892,8 @@ public class GregSpeech {
             case "fish" -> pick("negFish", NEGATION_FISH);
             case "mine" -> pick("negMine", NEGATION_MINE);
             case "hunt" -> pick("negHunt", NEGATION_HUNT);
+            case "smelt" -> pick("negSmelt", NEGATION_SMELT);
+            case "build" -> pick("negBuild", NEGATION_BUILD);
             case "follow" -> pick("negFollow", NEGATION_FOLLOW);
             case "guard" -> pick("negGuard", NEGATION_GUARD);
             default -> pick("negGeneric", NEGATION_GENERIC);
@@ -3080,6 +3254,7 @@ public class GregSpeech {
     public static String torchesOff() { return pick("tOff", TORCHES_OFF); }
     public static String torchPlaced() { return pick("tPlaced", TORCH_PLACED); }
     public static String torchesEmpty() { return pick("tEmpty", TORCHES_EMPTY); }
+    public static String torchCannotPlace() { return pick("tNoSpace", TORCH_CANNOT_PLACE); }
     public static String torchesCrafted() { return pick("tCraft", TORCHES_CRAFTED); }
 
     public static String huntStart(int amount, GregDialogueEngine.MoodTier tier) {
@@ -3096,6 +3271,59 @@ public class GregSpeech {
     public static String huntNoPrey() { return pick("huntNoPrey", HUNT_NO_PREY); }
     public static String huntInvFull(int amount) { return pick("huntFull", HUNT_INV_FULL).replace("{amount}", String.valueOf(amount)); }
     public static String huntBerries() { return pick("huntBer", HUNT_BERRIES); }
+
+    public static String wandGiven() { return pick("wGiven", WAND_GIVEN); }
+    public static String wandBoundChest(int x, int y, int z) {
+        return pick("wChest", WAND_BOUND_CHEST)
+                .replace("{x}", String.valueOf(x)).replace("{y}", String.valueOf(y)).replace("{z}", String.valueOf(z));
+    }
+    public static String wandBoundFurnace(int x, int y, int z) {
+        return pick("wFurn", WAND_BOUND_FURNACE)
+                .replace("{x}", String.valueOf(x)).replace("{y}", String.valueOf(y)).replace("{z}", String.valueOf(z));
+    }
+    public static String wandPoint1(int x, int y, int z) {
+        return pick("wP1", WAND_POINT1)
+                .replace("{x}", String.valueOf(x)).replace("{y}", String.valueOf(y)).replace("{z}", String.valueOf(z));
+    }
+    public static String wandPoint2(int w, int d, int y) {
+        return pick("wP2", WAND_POINT2)
+                .replace("{w}", String.valueOf(w)).replace("{d}", String.valueOf(d)).replace("{y}", String.valueOf(y));
+    }
+    public static String wandZoneTooBig(int w, int d) {
+        return pick("wBig", WAND_ZONE_TOO_BIG)
+                .replace("{w}", String.valueOf(w)).replace("{d}", String.valueOf(d));
+    }
+    public static String wandZoneCleared() { return pick("wClear", WAND_ZONE_CLEARED); }
+
+    public static String smeltStart() { return pick("smStart", SMELT_START); }
+    public static String smeltDone(int amount) { return pick("smDone", SMELT_DONE).replace("{amount}", String.valueOf(amount)); }
+    public static String smeltNoFurnace() { return pick("smNoF", SMELT_NO_FURNACE); }
+    public static String smeltNothing() { return pick("smNoth", SMELT_NOTHING); }
+    public static String smeltNoFuel() { return pick("smNoFuel", SMELT_NO_FUEL); }
+    public static String smeltBlocked() { return pick("smBlock", SMELT_BLOCKED); }
+
+    public static String buildStartFlatten(int w, int d) {
+        return pick("bFlat", BUILD_START_FLATTEN).replace("{w}", String.valueOf(w)).replace("{d}", String.valueOf(d));
+    }
+    public static String buildStartFloor(int w, int d) {
+        return pick("bFloor", BUILD_START_FLOOR).replace("{w}", String.valueOf(w)).replace("{d}", String.valueOf(d));
+    }
+    public static String buildStartWalls(int w, int d, int h) {
+        return pick("bWalls", BUILD_START_WALLS)
+                .replace("{w}", String.valueOf(w)).replace("{d}", String.valueOf(d)).replace("{h}", String.valueOf(h));
+    }
+    public static String buildDone(int amount) { return pick("bDone", BUILD_DONE).replace("{amount}", String.valueOf(amount)); }
+    public static String buildNoBlocks() { return pick("bNoBlk", BUILD_NO_BLOCKS); }
+    public static String buildInvFull() { return pick("bFull", BUILD_INV_FULL); }
+    public static String breakLookedStart(int count) {
+        if (count <= 1) {
+            return pick("brkLook1", BREAK_LOOKED_START_ONE);
+        }
+        return pick("brkLookN", BREAK_LOOKED_START_MANY).replace("{amount}", String.valueOf(count));
+    }
+    public static String breakLookedNothing() { return pick("brkLook0", BREAK_LOOKED_NOTHING); }
+    public static String chestNothingToStore() { return pick("chEmpty", CHEST_NOTHING_TO_STORE); }
+    public static String ownerNothingToGive() { return pick("ownEmpty", OWNER_NOTHING_TO_GIVE); }
     public static String mineResupplyStart(int amount) {
         return pick("mineResS", MINE_RESUPPLY_START).replace("{amount}", String.valueOf(amount));
     }
@@ -3112,9 +3340,16 @@ public class GregSpeech {
     public static String proactiveOfferMine() { return pick("offMine", PROACTIVE_OFFER_MINE); }
 
     public static String help() {
-        return "Теперь можно писать в чат прямо без слова «грег»! Команды: стой, иди, тп, охраняй, статус, статистика, это дом, домой, "
-                + "добудь дерева [кол-во], порыбачь [кол-во], добудь еды / на охоту [кол-во], шахтёр («погнали в шахту», «пробей туннель», «спускайся к алмазам», «нам нужно железо»), "
-                + "ставь факелы / не ставь факелы, складывай сюда, приноси мне, оставь у себя, спрашивай. Ещё: 2 задачи, отмены («не копай»), выбор, монетка, КНБ и болтовня!";
+        return "Пиши в чат прямо без слова «грег»! "
+                + "База: стой, иди, тп, охраняй, статус, статистика, где мы, это дом, домой. "
+                + "Доставка: складывай сюда, приноси мне, оставь у себя, спрашивай. "
+                + "Работы: добудь дерева [N], порыбачь [N], добудь еды / на охоту [N], "
+                + "шахта («погнали в шахту», «пробей туннель», «спускайся вниз», «к алмазам»), "
+                + "переплавь / пожарь (печь). "
+                + "Свет: ставь факелы / не ставь факелы, поставь факел (прямо сейчас). "
+                + "Стройка и Жезл: дай жезл («Жезл Грега» — пульт, привязка сундука/печи/кровати, Shift+ПКМ — зона), "
+                + "выровняй, сделай пол, построй стены/забор, убери блок. "
+                + "Ещё: 2 задачи («а потом»), отмены («не строй», «не жарь»), выбор «А или Б», монетка, КНБ и болтовня!";
     }
 
     public static String translateBiome(String path) {

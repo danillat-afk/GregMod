@@ -18,8 +18,13 @@ public class GregCommandParser {
         FISH,
         HUNT_FOOD,
         MINE_ORE,
+        GIVE_WAND,
+        SMELT,
+        BUILD_AREA,
+        BREAK_LOOKED,
         TORCHES_ON,
         TORCHES_OFF,
+        PLACE_TORCH,
         DELIVERY_CHEST,
         DELIVERY_OWNER,
         DELIVERY_KEEP,
@@ -92,7 +97,8 @@ public class GregCommandParser {
         public boolean isActionCommand() {
             return switch (action) {
                 case TELEPORT, FOLLOW, STAY, GUARD, SET_HOME, GO_HOME,
-                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, TORCHES_ON, TORCHES_OFF,
+                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
+                     TORCHES_ON, TORCHES_OFF, PLACE_TORCH,
                      DELIVERY_CHEST, DELIVERY_OWNER, DELIVERY_KEEP, DELIVERY_ASK,
                      PRONOUN_GO_THERE, PRONOUN_ATTACK, PRONOUN_PICKUP -> true;
                 default -> false;
@@ -101,6 +107,8 @@ public class GregCommandParser {
     }
 
     private static final Pattern NUMBER_PATTERN = Pattern.compile("\\b(\\d+)\\b");
+    private static final Pattern IN_CHEST_PATTERN = Pattern.compile("(?<![а-яa-z0-9_])в сундук(?![а-яa-z0-9_])");
+    private static final Pattern IN_HOME_PATTERN = Pattern.compile("(?<![а-яa-z0-9_])в дом(?![а-яa-z0-9_])");
 
     private static final String[] QUEUE_SEPARATORS = {
             " а потом ",
@@ -152,6 +160,9 @@ public class GregCommandParser {
 
     private static ParsedCommand parseSingle(String rawNormalized) {
         String text = normalize(rawNormalized);
+        String shortClean = stripGregName(text).replaceAll("[!?.,]", " ").replaceAll("\\s+", " ").trim();
+        int shortWords = shortClean.isEmpty() ? 0 : shortClean.split("\\s+").length;
+        boolean isLongQuestion = text.contains("?") && shortWords >= 5 && !startsWithCommandWord(shortClean);
 
         // 1. Помощь / список команд
         if (containsAny(text,
@@ -160,9 +171,9 @@ public class GregCommandParser {
         }
 
         // 2. Наезды и ругань ПЕРЕД командами движения и отрицаниями («иди нахуй» не должно стать FOLLOW)
-        if (containsAny(text,
+        if (containsWord(shortClean, "лох") || containsAny(text,
                 "иди нахуй", "пошел нахуй", "иди в жопу", "пошел в жопу", "заткнись", "замолчи",
-                "лох", "тупой", "дебил", "идиот", "дурак", "даун", "уебок", "уебан", "мудак",
+                "тупой", "дебил", "идиот", "дурак", "даун", "уебок", "уебан", "мудак",
                 "мудила", "чмо", "пидор", "сука", "бесишь", "заебал", "говно", "бесполезн")) {
             return new ParsedCommand(Action.CHAT_INSULT, 0);
         }
@@ -174,11 +185,14 @@ public class GregCommandParser {
         }
 
         // 4. Команды доставки / сундука (ПЕРЕД телепортом)
-        if (containsAny(text,
+        if (IN_CHEST_PATTERN.matcher(text).find() || containsAny(text,
                 "складывай сюда", "положи сюда", "клади сюда", "кидай сюда", "убирай сюда",
                 "сюда складывай", "сюда клади", "сюда положи", "сюда кидай",
-                "в этот сундук", "в сундук", "складывай в сундук", "неси в сундук",
+                "в этот сундук", "складывай в сундук", "неси в сундук",
                 "отнеси в сундук", "тащи в сундук", "клади в сундук", "положи в сундук",
+                "сложи в сундук", "сложи все", "сложи всё", "иди сложи", "сложи вещи",
+                "сложи ресурсы", "сложи лут", "сложи предмет", "разгрузи", "выгрузи",
+                "выложи в сундук", "отнеси на склад", "сдай лут", "сдай вещи",
                 "в бочку", "складывай в бочку", "положи в бочку", "клади в бочку")) {
             return new ParsedCommand(Action.DELIVERY_CHEST, 0);
         }
@@ -187,14 +201,16 @@ public class GregCommandParser {
                 "собирай у себя", "оставляй у себя", "оставь у себя", "держи у себя",
                 "храни у себя", "у себя оставь", "у себя держи", "оставь себе",
                 "себе оставь", "себе забирай", "в свой инвентарь", "не отдавай",
-                "к себе складывай", "собирай себе", "держи себе", "у себя")) {
+                "к себе складывай", "собирай себе", "держи себе")) {
             return new ParsedCommand(Action.DELIVERY_KEEP, 0);
         }
 
         if (containsAny(text,
                 "приноси мне", "неси мне", "отнеси мне", "тащи мне", "отдай мне",
                 "давай мне", "мне неси", "мне приноси", "ко мне неси", "принеси мне",
-                "в руки", "отдай все", "отдавай мне")) {
+                "в руки", "отдай все", "отдавай мне",
+                "отдай вещи", "отдай ресурсы", "отдай лут", "отдай блоки", "отдай добычу",
+                "скинь мне", "скинь вещи", "скинь лут")) {
             return new ParsedCommand(Action.DELIVERY_OWNER, 0);
         }
 
@@ -215,10 +231,24 @@ public class GregCommandParser {
             return new ParsedCommand(Action.CHAT_STATS, 0);
         }
 
-        // 5a. Включение авто-факелов (без ложного срабатывания на подстроку «свет» внутри «рассвет»)
-        if (containsAny(text,
-                "ставь факел", "включи факел", "включи автофакел", "факелы",
-                "освещай", "посвети", "дай свет", "включи свет")) {
+        // 5a. Явная команда «поставь факел» прямо сейчас (ДО TORCHES_ON и разговорника)
+        boolean isTorchInventoryQuestion = containsAny(text,
+                "есть", "сколько", "где", "остал", "хватит ли", "много ли");
+        boolean explicitPlaceTorchNow = !isTorchInventoryQuestion && containsAny(text,
+                "поставь факел", "факел поставь", "кинь факел", "воткни факел",
+                "поставь свет", "поставь тут факел", "поставь здесь факел",
+                "факел сюда", "факел тут", "факел здесь",
+                "поставишь факел", "факел поставишь", "может поставишь факел", "факел может поставишь");
+        if (explicitPlaceTorchNow) {
+            return new ParsedCommand(Action.PLACE_TORCH, 0);
+        }
+
+        // 5b. Включение авто-факелов (без ложного срабатывания на вопросы про факелы и подстроку «свет» внутри «рассвет»)
+        boolean explicitTorchCmd = containsAny(text,
+                "ставь факел", "включи факел", "включи автофакел",
+                "освещай", "посвети", "дай свет", "включи свет");
+        boolean isTorchQuestion = text.contains("?") || isTorchInventoryQuestion;
+        if (explicitTorchCmd || (text.contains("факелы") && !isTorchQuestion)) {
             return new ParsedCommand(Action.TORCHES_ON, 0);
         }
 
@@ -231,20 +261,20 @@ public class GregCommandParser {
             return new ParsedCommand(Action.SET_HOME, 0);
         }
 
-        if (containsAny(text,
-                "домой", "на базу", "к дому", "в дом", "иди в хату", "вали в хату")) {
+        if (IN_HOME_PATTERN.matcher(text).find() || containsAny(text,
+                "домой", "на базу", "к дому", "иди в хату", "вали в хату")) {
             return new ParsedCommand(Action.GO_HOME, 0);
         }
 
-        // 7. Телепорт
-        if (containsAny(text,
-                "тп", "телепорт", "ко мне", "сюда", "вернись", "приди", "подлети", "бегом ко мне")) {
+        // 7. Телепорт (в длинном вопросе не перехватываем широкое «сюда» / «ко мне»)
+        boolean tpCmd = containsWord(shortClean, "тп") || containsAny(text, "тпш", "тпх", "телепорт", "бегом ко мне");
+        if (isLongQuestion
+                ? tpCmd
+                : (tpCmd || containsAny(text, "ко мне", "сюда", "вернись", "приди", "подлети"))) {
             return new ParsedCommand(Action.TELEPORT, 0);
         }
 
         // 7a. Короткие местоимения-отмены («хватит», «брось», «отстань», «забей», «хорош») ПЕРЕД STAY
-        String shortClean = stripGregName(text).replaceAll("[!?.,]", " ").replaceAll("\\s+", " ").trim();
-        int shortWords = shortClean.isEmpty() ? 0 : shortClean.split("\\s+").length;
         if (shortWords >= 1 && shortWords <= 3 && (containsWord(shortClean, "хватит")
                 || containsWord(shortClean, "брось")
                 || containsWord(shortClean, "отстань")
@@ -254,9 +284,11 @@ public class GregCommandParser {
         }
 
         // 8. Стоп / ожидание
-        if (containsAny(text,
-                "стой", "жди", "стоп", "хватит", "отбой", "замри", "остановись",
-                "не двигайся", "хвать", "отмена", "на месте")) {
+        if (containsWord(shortClean, "стой") || containsWord(shortClean, "постой")
+                || containsWord(shortClean, "жди") || containsWord(shortClean, "подожди")
+                || containsAny(text,
+                        "стоп", "хватит", "отбой", "замри", "остановись",
+                        "не двигайся", "хвать", "отмена", "на месте")) {
             return new ParsedCommand(Action.STAY, 0);
         }
 
@@ -296,9 +328,35 @@ public class GregCommandParser {
             return orChoice;
         }
 
-        // 10. Добыча дерева (исключаем слово «деревня»)
+        // 9c. Жезл Грега, переплавка/готовка и мини-строитель по зоне (ПЕРЕД CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE)
+        if (containsAny(text,
+                "дай жезл", "выдай жезл", "нужен жезл", "жезл грега",
+                "дай указк", "выдай указк", "нужна указк", "указка грега")
+                || (shortWords <= 2 && (containsWord(shortClean, "жезл")
+                || containsWord(shortClean, "указка")
+                || containsWord(shortClean, "указку")))) {
+            return new ParsedCommand(Action.GIVE_WAND, 0);
+        }
+
+        if (containsAny(text,
+                "переплав", "расплав", "плавь", "пожарь", "жарь", "запек",
+                "в печку", "в печь", "приготовь ед", "приготовь мяс", "приготовь рыб")) {
+            return new ParsedCommand(Action.SMELT, 0);
+        }
+
+        ParsedCommand breakCmd = parseBreakLooked(text);
+        if (breakCmd != null) {
+            return breakCmd;
+        }
+
+        ParsedCommand buildCmd = parseBuildArea(text);
+        if (buildCmd != null) {
+            return buildCmd;
+        }
+
+        // 10. Добыча дерева (исключаем слово «деревня» и точечный снос досок)
         if ((text.contains("дерев") && !text.contains("деревн"))
-                || containsAny(text, "бревн", "бревен", "доск", "сруб", "поруб", "наруб", "лесоруб", "дров", "руби")) {
+                || containsAny(text, "бревн", "бревен", "сруб", "поруб", "наруб", "лесоруб", "дров", "руби")) {
             int amount = extractAmount(text, 16);
             return new ParsedCommand(Action.CHOP_WOOD, amount);
         }
@@ -342,8 +400,8 @@ public class GregCommandParser {
         }
 
         // 11. Охрана / атака
-        if (containsAny(text,
-                "охраняй", "защищай", "бей", "атакуй", "убей", "прикрой", "мочи", "стража")) {
+        if (containsWord(shortClean, "бей") || containsAny(text,
+                "охраняй", "защищай", "атакуй", "убей", "прикрой", "мочи", "стража")) {
             return new ParsedCommand(Action.GUARD, 0);
         }
 
@@ -353,9 +411,10 @@ public class GregCommandParser {
             return new ParsedCommand(Action.CHAT_WHAT_TO_DO, 0);
         }
 
-        // 13. Следование
-        if (containsAny(text,
-                "за мной", "иди", "пошли", "пойдем", "рядом", "следуй", "двигай", "бежим", "давай за")) {
+        // 13. Следование (длинные вопросы со словами «иди»/«пошли» отдаём ИИ/CHAT_QUESTION)
+        if (!isLongQuestion && (containsWord(shortClean, "иди") || containsWord(shortClean, "пойди")
+                || containsAny(text,
+                        "за мной", "пошли", "пойдем", "рядом", "следуй", "двигай", "бежим", "давай за"))) {
             return new ParsedCommand(Action.FOLLOW, 0);
         }
 
@@ -434,23 +493,27 @@ public class GregCommandParser {
             return new ParsedCommand(Action.CHAT_SORRY, 0);
         }
 
-        if (containsAny(text,
-                "пока", "бб", "спокойной ночи", "я спать", "до завтра", "бывай")) {
+        if ((containsWord(shortClean, "пока") && shortWords <= 3)
+                || containsWord(shortClean, "бб")
+                || containsAny(text, "спокойной ночи", "я спать", "до завтра", "бывай")) {
             return new ParsedCommand(Action.CHAT_GOODBYE, 0);
         }
 
         if (containsAny(text,
-                "привет", "здорово", "дарова", "салам", "хай", "ку", "доброе утро", "добрый вечер")) {
+                "привет", "здорово", "дарова", "салам", "доброе утро", "добрый вечер")
+                || containsWord(shortClean, "хай")
+                || containsWord(shortClean, "ку")) {
             return new ParsedCommand(Action.CHAT_GREETING, 0);
         }
 
-        if (containsAny(text,
+        if (!isLongQuestion && containsAny(text,
                 "страшно", "крипер", "зомби", "скелет", "пещера", "темно", "сдохнем", "убьют", "боюсь")) {
             return new ParsedCommand(Action.CHAT_DANGER, 0);
         }
 
-        if (containsAny(text,
-                "жрать", "есть хочу", "хочу есть", "хочу жрать", "голодный", "покорми", "еда", "пожрать", "хавать", "кушать")) {
+        if (!isLongQuestion && (containsWord(shortClean, "еда") || containsWord(shortClean, "еды") || containsWord(shortClean, "еду")
+                || containsAny(text,
+                        "жрать", "есть хочу", "хочу есть", "хочу жрать", "голодный", "покорми", "пожрать", "хавать", "кушать"))) {
             return new ParsedCommand(Action.CHAT_FOOD, 0);
         }
 
@@ -474,6 +537,14 @@ public class GregCommandParser {
                 "выключи факел", "убери факел", "без факел",
                 "выключи автофакел", "не освещай")) {
             return new ParsedCommand(Action.TORCHES_OFF, 0);
+        }
+        if (containsAny(text,
+                "не жарь", "не плавь", "хватит жарить", "хватит плавить", "перестань жарить", "перестань плавить")) {
+            return new ParsedCommand(Action.CHAT_NEGATION, 0, "smelt", null);
+        }
+        if (containsAny(text,
+                "не строй", "хватит строить", "перестань строить", "не ровняй", "хватит ровнять")) {
+            return new ParsedCommand(Action.CHAT_NEGATION, 0, "build", null);
         }
         if (containsAny(text,
                 "не копай", "хватит копать", "перестань копать", "не добывай", "хватит руды",
@@ -501,6 +572,63 @@ public class GregCommandParser {
         }
         if (containsAny(text, "не тащи", "не носи", "не надо тащить")) {
             return new ParsedCommand(Action.CHAT_NEGATION, 0, "generic", null);
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseBreakLooked(String text) {
+        if (containsAny(text,
+                "на которую смотрю", "на который смотрю", "на что смотрю", "куда смотрю",
+                "убери это", "сломай это", "снеси это", "сруби это", "разбей это",
+                "убери блок", "сломай блок", "снеси блок", "сруби блок", "разбей блок",
+                "убери этот блок", "сломай этот блок", "снеси этот блок", "сруби этот блок",
+                "убери доск", "сломай доск", "сруби доск", "снеси доск", "оставшуюся доск", "оставшийся блок",
+                "доска сверху", "блок сверху", "сверху остал", "вверху остал", "в воздухе остал",
+                "висит блок", "висит доск", "забыл убрать", "забыл срубить", "забыл сломать",
+                "остался блок", "осталась доск", "лишний блок", "лишняя доск")) {
+            boolean overhead = containsAny(text,
+                    "сверху", "вверху", "в воздухе", "висит", "остал", "забыл убрать", "забыл срубить", "забыл сломать", "доск");
+            return new ParsedCommand(Action.BREAK_LOOKED, 0, overhead ? "OVERHEAD" : "LOOK", null);
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseBuildArea(String text) {
+        if (containsAny(text,
+                "построй стен", "сделай стен", "обнеси стен",
+                "построй забор", "сделай забор", "обнеси забор",
+                "построй коробк", "сделай коробк", "стены вокруг")) {
+            boolean fence = text.contains("забор");
+            int h = extractAmount(text, fence ? 1 : 3);
+            h = Math.max(1, Math.min(6, h));
+            return new ParsedCommand(Action.BUILD_AREA, h, "WALLS", fence ? "FENCE" : "SOLID");
+        }
+        if (containsAny(text,
+                "сделай пол", "построй пол", "замости",
+                "сделай платформ", "построй платформ", "выложи пол",
+                "сделай площадк", "построй площадк")) {
+            int radius = extractAmount(text, 0);
+            return new ParsedCommand(Action.BUILD_AREA, radius, "FLOOR", null);
+        }
+        if (containsAny(text,
+                "выровняй", "разровняй", "выравнивай",
+                "расчисти площадк", "расчисти зон", "расчисти участ",
+                "расчисти тут", "расчисти территор", "убери все тут", "сровняй",
+                "сноси вс", "снеси вс", "ломай вс", "сломай вс", "разбери вс", "убери вс",
+                "снеси стен", "сноси стен", "сломай стен", "разбери стен",
+                "снеси постройк", "сноси постройк", "разбери постройк", "разбирай постройк",
+                "снеси забор", "сноси забор", "разбери забор",
+                "снеси коробк", "сноси коробк", "разбери коробк",
+                "очисти зон", "очисти участ", "сравни с земл")) {
+            int radius = extractAmount(text, 0);
+            return new ParsedCommand(Action.BUILD_AREA, radius, "FLATTEN", null);
+        }
+        boolean hasDemolishVerb = containsAny(text, "сноси", "снеси", "разбери", "разбирай", "ломай", "сломай");
+        boolean hasDemolishScope = containsAny(text, "стен", "постройк", "забор", "коробк", "зон", "участ")
+                || Pattern.compile("(?<![а-яa-z0-9_])(?:все|всё)(?![а-яa-z0-9_])").matcher(text).find();
+        if (hasDemolishVerb && hasDemolishScope) {
+            int radius = extractAmount(text, 0);
+            return new ParsedCommand(Action.BUILD_AREA, radius, "FLATTEN", null);
         }
         return null;
     }
@@ -838,7 +966,20 @@ public class GregCommandParser {
         return false;
     }
 
-    private static int extractAmount(String text, int defaultAmount) {
+    private static boolean startsWithCommandWord(String cleaned) {
+        if (cleaned == null || cleaned.isEmpty()) return false;
+        String first = cleaned.split("\\s+")[0];
+        return switch (first) {
+            case "иди", "пошли", "пойдем", "двигай", "бежим", "следуй",
+                 "тп", "телепорт", "ставь", "включи", "освещай", "посвети",
+                 "принеси", "добудь", "налови", "накопай", "построй", "выровняй",
+                 "сноси", "снеси", "убери", "сломай" -> true;
+            default -> false;
+        };
+    }
+
+    public static int extractAmount(String rawText, int defaultAmount) {
+        String text = normalize(rawText);
         Matcher stackNumMatcher = Pattern.compile("(\\d+)\\s*стак").matcher(text);
         if (stackNumMatcher.find()) {
             try {

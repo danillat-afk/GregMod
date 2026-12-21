@@ -53,6 +53,7 @@ import net.minecraft.world.entity.monster.Witch;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.AxeItem;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.FishingRodItem;
@@ -60,20 +61,28 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.PickaxeItem;
+import net.minecraft.world.item.ShovelItem;
 import net.minecraft.world.item.SwordItem;
 import net.minecraft.world.item.TridentItem;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.crafting.AbstractCookingRecipe;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.SmokerBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.level.storage.loot.BuiltInLootTables;
@@ -81,6 +90,7 @@ import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -109,6 +119,8 @@ public class GregEntity extends PathfinderMob {
         FISH,
         HUNT_FOOD,
         MINE_ORE,
+        SMELT,
+        BUILD,
         DELIVERING,
         GO_CONTEXT_POS,
         PICKUP_ITEM
@@ -210,6 +222,22 @@ public class GregEntity extends PathfinderMob {
         }
     }
 
+    public enum BuildJob {
+        FLATTEN,
+        FLOOR,
+        WALLS,
+        SPOT_BREAK;
+
+        public static BuildJob fromName(String raw) {
+            if (raw == null || raw.isBlank()) return FLATTEN;
+            try {
+                return BuildJob.valueOf(raw.toUpperCase(java.util.Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                return FLATTEN;
+            }
+        }
+    }
+
     public enum MineStyle {
         AUTO,
         TUNNEL,
@@ -288,10 +316,10 @@ public class GregEntity extends PathfinderMob {
     // =========================================================================
     private int repathCooldown = 0;
     private int stuckTicks = 0;
-    private int noPathStrikes = 0;
     private Vec3 lastTrackedPos = null;
-    private BlockPos activeDetourPos = null;
-    private final Deque<BlockPos> recentDetours = new ArrayDeque<>();
+    private final Deque<BlockPos> returnBreadcrumbs = new ArrayDeque<>();
+    private String breadcrumbDim = "";
+    private final GregNavigator baritoneNav = new GregNavigator();
     private int failedTargetsInRow = 0;
     private boolean followBlockedNotified = false;
     private int followBlockedTicks = 0;
@@ -300,8 +328,6 @@ public class GregEntity extends PathfinderMob {
 
     private static final int REPATH_INTERVAL = 20;
     private static final int STUCK_CHECK_INTERVAL = 20;
-    private static final int MAX_STUCK_TICKS = 80;
-    private static final int MAX_NO_PATH_STRIKES = 4;
     private static final int FOLLOW_BLOCKED_GRACE = 100;
     private static final int MAX_FAILED_TARGETS = 4;
     private static final long BLACKLIST_DURATION = 2400L;
@@ -462,7 +488,7 @@ public class GregEntity extends PathfinderMob {
     private int tunnelTurnsInRow = 0;
     private int tunnelCursorApproachTicks = 0;
     private int mineTunnelCommentCooldown = 0;
-    private static final int MAX_TUNNEL_STEPS = 140;
+    private static final int MAX_TUNNEL_STEPS = 250;
 
     // Шахтёр v3: рейс на разгрузку в сундук при полном рюкзаке, крафт факелов, атмосфера шахты
     private boolean mineResumePending = false;
@@ -523,6 +549,35 @@ public class GregEntity extends PathfinderMob {
     private int huntBerryCommentCooldown = 0;
     private final Set<UUID> unreachablePrey = new HashSet<>();
     private final Set<UUID> unreachableDrops = new HashSet<>();
+
+    // =========================================================================
+    // ЖЕЗЛ ГРЕГА, ПЕЧЬ (SMELT) И МИНИ-СТРОИТЕЛЬ ПО ЗОНЕ (BUILD)
+    // =========================================================================
+    private BlockPos linkedFurnacePos = null;
+    private BlockPos zonePos1 = null;
+    private BlockPos zonePos2 = null;
+    private ResourceLocation zoneDimension = null;
+
+    private int smeltItemsDone = 0;
+    private int smeltIdleTicks = 0;
+    private boolean smeltWarnedNoFuel = false;
+
+    private BuildJob buildJob = BuildJob.FLATTEN;
+    private boolean buildPreferFence = false;
+    private int buildWallHeight = 3;
+    private BlockPos buildMin = null;
+    private BlockPos buildMax = null;
+    private int buildTargetY = 64;
+    private BlockPos currentBuildBlock = null;
+    private int buildProgress = 0;
+    private int buildDuration = 0;
+    private int buildBlocksDone = 0;
+    private final Set<BlockPos> buildSkipped = new HashSet<>();
+    private final List<BlockPos> spotBreakTargets = new ArrayList<>();
+    private BuildTask activeBuildTask = null;
+    private BlockPos activeBuildStandPos = null;
+    private int buildApproachTicks = 0;
+    private boolean buildStandRetried = false;
 
     private record FishingSpot(BlockPos standPos, BlockPos waterPos) {}
 
@@ -854,6 +909,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.contextMoveTarget = pos.immutable();
         this.lastTaskLabel = "шёл к «" + getLastContextLabel() + "»";
@@ -865,6 +921,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.pickupTargetUuid = item.getUUID();
         this.lastTaskLabel = "подбирал лут";
@@ -877,6 +934,47 @@ public class GregEntity extends PathfinderMob {
 
     public void setAutoTorchesEnabled(boolean enabled) {
         this.autoTorchesEnabled = enabled;
+    }
+
+    public boolean hasAxe() {
+        if (this.getMainHandItem().getItem() instanceof AxeItem) {
+            return true;
+        }
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.getItem() instanceof AxeItem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean ensureAxeEquipped() {
+        BlockState oakLog = Blocks.OAK_LOG.defaultBlockState();
+        ItemStack current = this.getMainHandItem();
+        float bestSpeed = (current.getItem() instanceof AxeItem) ? current.getDestroySpeed(oakLog) : -1.0f;
+        int bestSlot = -1;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack candidate = this.inventory.getItem(i);
+            if (!candidate.isEmpty() && candidate.getItem() instanceof AxeItem) {
+                float speed = candidate.getDestroySpeed(oakLog);
+                if (speed > bestSpeed) {
+                    bestSpeed = speed;
+                    bestSlot = i;
+                }
+            }
+        }
+        if (bestSlot == -1) {
+            return current.getItem() instanceof AxeItem;
+        }
+        ItemStack prevMain = this.equipment.getItem(4).copy();
+        ItemStack axeCopy = this.inventory.getItem(bestSlot).copy();
+        this.inventory.setItem(bestSlot, prevMain);
+        this.inventory.setChanged();
+        this.equipment.setItem(4, axeCopy);
+        syncSafeFoodCount();
+        syncGearScore();
+        return true;
     }
 
     public boolean hasPickaxe() {
@@ -892,15 +990,23 @@ public class GregEntity extends PathfinderMob {
         return false;
     }
 
-    public boolean hasTorches() {
+    public int countTorches() {
+        int total = 0;
         for (int i = 0; i < this.inventory.getContainerSize(); i++) {
             ItemStack st = this.inventory.getItem(i);
             if (!st.isEmpty() && (st.is(Items.TORCH) || st.is(Items.SOUL_TORCH))) {
-                return true;
+                total += st.getCount();
             }
         }
         ItemStack offhand = this.equipment.getItem(5);
-        return !offhand.isEmpty() && (offhand.is(Items.TORCH) || offhand.is(Items.SOUL_TORCH));
+        if (!offhand.isEmpty() && (offhand.is(Items.TORCH) || offhand.is(Items.SOUL_TORCH))) {
+            total += offhand.getCount();
+        }
+        return total;
+    }
+
+    public boolean hasTorches() {
+        return countTorches() > 0;
     }
 
     private boolean ensurePickaxeEquipped() {
@@ -929,6 +1035,7 @@ public class GregEntity extends PathfinderMob {
         this.inventory.setChanged();
         this.equipment.setItem(4, pickCopy);
         syncSafeFoodCount();
+        syncGearScore();
         return true;
     }
 
@@ -944,6 +1051,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -1020,8 +1128,8 @@ public class GregEntity extends PathfinderMob {
                 chat(owner, GregSpeech.guard(tier));
             }
             case CHOP_WOOD -> {
-                boolean hasTool = !this.getMainHandItem().isEmpty();
                 startChoppingWood(cmd.amount());
+                boolean hasTool = !this.getMainHandItem().isEmpty();
                 chat(owner, GregSpeech.chopStart(cmd.amount(), hasTool, tier));
             }
             case FISH -> {
@@ -1034,6 +1142,12 @@ public class GregEntity extends PathfinderMob {
             case HUNT_FOOD -> {
                 startHuntingFood(cmd.amount());
                 chat(owner, GregSpeech.huntStart(cmd.amount(), tier));
+            }
+            case SMELT -> startSmelting(owner);
+            case BUILD_AREA -> {
+                BuildJob job = BuildJob.fromName(cmd.textA());
+                boolean fence = "FENCE".equalsIgnoreCase(cmd.textB());
+                startBuilding(owner, job, cmd.amount(), fence);
             }
             case MINE_ORE -> {
                 OreFilter filter = OreFilter.fromName(cmd.textA());
@@ -1049,6 +1163,15 @@ public class GregEntity extends PathfinderMob {
                     }
                 } else {
                     chat(owner, GregSpeech.mineNoPickaxe());
+                }
+            }
+            case PLACE_TORCH -> {
+                setAutoTorchesEnabled(true);
+                TorchPlaceResult res = placeTorchNow(owner, true);
+                switch (res) {
+                    case PLACED -> chat(owner, GregSpeech.torchPlaced());
+                    case NO_TORCHES -> chat(owner, GregSpeech.torchesEmpty());
+                    case NO_SPACE -> chat(owner, GregSpeech.torchCannotPlace());
                 }
             }
             case TORCHES_ON -> {
@@ -1126,6 +1249,19 @@ public class GregEntity extends PathfinderMob {
         return (int) Math.round(Math.sqrt(this.blockPosition().distSqr(this.homePos)));
     }
 
+    public boolean isUnderRoof() {
+        return !this.level().canSeeSky(this.blockPosition());
+    }
+
+    public boolean isAtHome() {
+        return hasHomeInCurrentDimension() && getDistanceToHomeBlocks() <= 16;
+    }
+
+    public boolean isIndoors() {
+        return isUnderRoof() && (this.blockPosition().getY() >= 48
+                || (hasHomeInCurrentDimension() && getDistanceToHomeBlocks() <= 24));
+    }
+
     public String getStatsText() {
         return GregSpeech.statsReport(
                 this.treesChoppedTotal,
@@ -1146,7 +1282,7 @@ public class GregEntity extends PathfinderMob {
                 .add(Attributes.MAX_HEALTH, 40.0)
                 .add(Attributes.MOVEMENT_SPEED, 0.32)
                 .add(Attributes.ATTACK_DAMAGE, 5.0)
-                .add(Attributes.FOLLOW_RANGE, 64.0);
+                .add(Attributes.FOLLOW_RANGE, 128.0);
     }
 
     @Override
@@ -1195,6 +1331,12 @@ public class GregEntity extends PathfinderMob {
         boolean damaged = super.hurt(source, amount);
         if (damaged && !this.level().isClientSide) {
             syncEntityToEquipment();
+            if (!this.isAlive() || amount >= 4.0f || this.getHealth() <= this.getMaxHealth() * 0.35f) {
+                clearBreakProgress();
+            }
+            if (this.mode == Mode.GO_HOME || this.mode == Mode.DELIVERING || this.mode == Mode.GO_CONTEXT_POS) {
+                this.baritoneNav.onDamaged(this);
+            }
 
             Player owner = this.getOwner();
             Entity attacker = source.getEntity();
@@ -1219,6 +1361,7 @@ public class GregEntity extends PathfinderMob {
     protected InteractionResult mobInteract(Player player, InteractionHand hand) {
         if (!this.level().isClientSide && hand == InteractionHand.MAIN_HAND) {
             if (this.ownerUuid == null || this.ownerUuid.equals(player.getUUID())) {
+                ensureWandInBackpack(player);
                 player.openMenu(new SimpleMenuProvider(
                         (syncId, playerInv, p) -> new GregMenu(syncId, playerInv, this.equipment, this.inventory),
                         Component.literal("Инвентарь Грега")
@@ -1233,6 +1376,8 @@ public class GregEntity extends PathfinderMob {
     public void die(DamageSource source) {
         super.die(source);
         if (!this.level().isClientSide) {
+            clearBreakProgress();
+            clearQueuedTask();
             this.gregDeathsCount++;
             chat(this.getOwner(), GregSpeech.gregDied());
             Containers.dropContents(this.level(), this.blockPosition(), this.equipment);
@@ -1270,6 +1415,7 @@ public class GregEntity extends PathfinderMob {
                 data.putString("HomeDim", this.homeDimension.toString());
             }
         }
+        saveFurnaceAndZone(data);
         data.putInt("StatTrees", this.treesChoppedTotal);
         data.putInt("StatMobs", this.mobsKilledTotal);
         data.putInt("StatFish", this.fishCaughtTotal);
@@ -1326,6 +1472,7 @@ public class GregEntity extends PathfinderMob {
                     ? ResourceLocation.tryParse(data.getString("HomeDim"))
                     : null;
         }
+        loadFurnaceAndZone(data);
         this.treesChoppedTotal = data.getInt("StatTrees");
         this.mobsKilledTotal = data.getInt("StatMobs");
         this.fishCaughtTotal = data.getInt("StatFish");
@@ -1352,6 +1499,7 @@ public class GregEntity extends PathfinderMob {
             loadEchoSpots(data.getList("GregEchoSpots", Tag.TAG_COMPOUND));
         }
         recordEvent(GregDialogueEngine.EventType.REVIVED, "");
+        ensureWandInBackpack(reviver);
         this.mode = Mode.FOLLOW;
     }
 
@@ -1369,11 +1517,14 @@ public class GregEntity extends PathfinderMob {
     }
 
     public void setMode(Mode mode) {
+        clearBreakProgress();
         if (this.mode != mode) {
             if (this.mode == Mode.CHOP_WOOD) this.lastTaskLabel = "рубил лес";
             else if (this.mode == Mode.FISH) this.lastTaskLabel = "рыбачил";
             else if (this.mode == Mode.HUNT_FOOD) this.lastTaskLabel = "охотился за едой";
             else if (this.mode == Mode.MINE_ORE) this.lastTaskLabel = "копал руду";
+            else if (this.mode == Mode.SMELT) this.lastTaskLabel = "плавил в печке";
+            else if (this.mode == Mode.BUILD) this.lastTaskLabel = "строил";
             else if (this.mode == Mode.GUARD) this.lastTaskLabel = "охранял";
             else if (this.mode == Mode.GO_HOME) this.lastTaskLabel = "шёл домой";
             else if (this.mode == Mode.DELIVERING) this.lastTaskLabel = "таскал лут";
@@ -1399,6 +1550,9 @@ public class GregEntity extends PathfinderMob {
         }
         if (mode != Mode.MINE_ORE) {
             clearMiningState();
+        }
+        if (mode != Mode.SMELT && mode != Mode.BUILD) {
+            clearSmeltAndBuildState();
         }
         if (mode != Mode.GO_CONTEXT_POS) {
             this.contextMoveTarget = null;
@@ -1447,29 +1601,36 @@ public class GregEntity extends PathfinderMob {
         return this.homePos;
     }
 
-    public void commandGoHome(Player owner) {
+    public boolean commandGoHome(Player owner) {
+        return commandGoHome(owner, "");
+    }
+
+    public boolean commandGoHome(Player owner, String suffix) {
+        String sfx = suffix == null ? "" : suffix;
         if (this.homePos == null) {
-            chat(owner, GregSpeech.homeNotSet());
-            return;
+            chat(owner, GregSpeech.homeNotSet() + sfx);
+            return false;
         }
         if (this.homeDimension != null && !this.homeDimension.equals(this.level().dimension().location())) {
-            chat(owner, GregSpeech.homeWrongDimension());
-            return;
+            chat(owner, GregSpeech.homeWrongDimension() + sfx);
+            return false;
         }
         if (this.distanceToSqr(Vec3.atCenterOf(this.homePos)) <= 9.0) {
             setMode(Mode.STAY);
-            chat(owner, GregSpeech.homeAlreadyThere());
-            return;
+            chat(owner, GregSpeech.homeAlreadyThere() + sfx);
+            return true;
         }
         clearCurrentChopTarget();
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.setTarget(null);
         this.mode = Mode.GO_HOME;
-        chat(owner, GregSpeech.homeGoing());
+        chat(owner, GregSpeech.homeGoing() + sfx);
+        return true;
     }
 
     public boolean isAwaitingDeliveryChoice() {
@@ -1490,6 +1651,8 @@ public class GregEntity extends PathfinderMob {
             case FISH -> "рыбачу (" + this.fishCaught + "/" + this.fishTargetAmount + ")";
             case HUNT_FOOD -> "добываю еду (" + this.foodCollected + "/" + this.foodTargetAmount + ")";
             case MINE_ORE -> (this.tunnelActive ? "копаю шахту (" : "копаю ") + this.currentOreFilter.labelRu() + " (" + this.oresCollected + "/" + this.oreTargetAmount + ")";
+            case SMELT -> "плавлю в печке (" + this.smeltItemsDone + " шт.)";
+            case BUILD -> "строю (" + this.buildBlocksDone + " бл.)";
             case DELIVERING -> "тащу лут";
             case GO_CONTEXT_POS -> "иду к метке";
             case PICKUP_ITEM -> "подбираю лут";
@@ -1530,10 +1693,19 @@ public class GregEntity extends PathfinderMob {
             return "Так себе, честно. После твоих приколов настроение в жопе, но я ещё терплю.";
         }
         if (this.level().isThundering()) {
-            return "Мокну под грозой, зато жив-здоров. Молния пока мимо бьёт.";
-        }
-        if (this.level().isRaining()) {
-            return "Сыро, мокро, но терпимо. ХП полное (" + Math.round(this.getHealth()) + "), жить можно.";
+            if (!isUnderRoof()) {
+                return "Мокну под грозой, зато жив-здоров. Молния пока мимо бьёт.";
+            }
+            if (isIndoors()) {
+                return "Слышу, там гроза херачит, но я под крышей — мне кайф.";
+            }
+        } else if (this.level().isRaining()) {
+            if (!isUnderRoof()) {
+                return "Сыро, мокро, но терпимо. ХП полное (" + Math.round(this.getHealth()) + "), жить можно.";
+            }
+            if (isIndoors()) {
+                return "Слышу, там ливень херачит, но я под крышей — сухо и заебись.";
+            }
         }
         if (this.getMainHandItem().isEmpty()) {
             return "Нормально, только руки пустые. Подкинул бы хоть железный меч или топор, жлоб.";
@@ -1572,23 +1744,6 @@ public class GregEntity extends PathfinderMob {
             return "Торчим под землёй, биом — " + biomeRu + " (" + coords + "). Темно и пахнет крипером." + homeSuffix;
         }
         return "Мы где-то тут: " + biomeRu + " (" + coords + "). Красиво, но могло быть и безопаснее." + homeSuffix;
-    }
-
-    public String replyWhatToDo() {
-        if (this.getHealth() <= this.getMaxHealth() * 0.5f) {
-            return "Для начала покорми меня, потом уже геройствовать пойдём.";
-        }
-        long dayTime = this.level().getDayTime() % 24000L;
-        if (dayTime >= 13000L && dayTime <= 23000L) {
-            return "Ночь на дворе — либо ложись спать, либо погнали мобов пиздить, мне оба варианта норм.";
-        }
-        if (this.getMainHandItem().isEmpty()) {
-            return "Дай мне нормальный топор или меч, а потом можно и лес валить, и в пещеры лезть.";
-        }
-        if (this.level().isRaining()) {
-            return "Дождь льёт — самое время навести порядок в сундуках или сходить в шахту.";
-        }
-        return "Погнали либо дерево рубить, либо искать пещеру с алмазами. Командуй, начальник!";
     }
 
     public String replyFood() {
@@ -1644,6 +1799,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -1653,6 +1809,7 @@ public class GregEntity extends PathfinderMob {
         this.searchCooldown = 0;
         this.mode = Mode.CHOP_WOOD;
         this.setTarget(null);
+        ensureAxeEquipped();
         if (this.getMainHandItem().isEmpty()) {
             adjustMood(-4);
             addTrait(RelationshipTrait.ABUSIVE, 1);
@@ -1668,6 +1825,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearHuntingState();
         clearMiningState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -1702,6 +1860,7 @@ public class GregEntity extends PathfinderMob {
                 this.inventory.setChanged();
                 this.equipment.setItem(4, rodCopy);
                 syncSafeFoodCount();
+                syncGearScore();
                 return true;
             }
         }
@@ -1722,10 +1881,8 @@ public class GregEntity extends PathfinderMob {
     private void resetNavigationState() {
         this.repathCooldown = 0;
         this.stuckTicks = 0;
-        this.noPathStrikes = 0;
-        this.activeDetourPos = null;
-        this.recentDetours.clear();
         this.lastTrackedPos = this.position();
+        this.baritoneNav.reset(this);
     }
 
     private void clearBreakProgress() {
@@ -1742,10 +1899,15 @@ public class GregEntity extends PathfinderMob {
             if (this.currentTunnelBlock != null) {
                 serverLevel.destroyBlockProgress(this.getId(), this.currentTunnelBlock, -1);
             }
+            if (this.currentBuildBlock != null) {
+                serverLevel.destroyBlockProgress(this.getId(), this.currentBuildBlock, -1);
+            }
         }
+        this.baritoneNav.clearBreakProgress(this);
         this.chopProgress = 0;
         this.leafProgress = 0;
         this.mineProgress = 0;
+        this.buildProgress = 0;
         this.currentLeafPos = null;
     }
 
@@ -1771,15 +1933,137 @@ public class GregEntity extends PathfinderMob {
         return expireAt != null && expireAt > this.level().getGameTime();
     }
 
-    private void rememberDetour(BlockPos pos) {
-        BlockPos imm = pos.immutable();
-        this.recentDetours.addLast(imm);
-        while (this.recentDetours.size() > 4) {
-            this.recentDetours.removeFirst();
+    Deque<BlockPos> getReturnBreadcrumbs() {
+        return this.returnBreadcrumbs;
+    }
+
+    String getBreadcrumbDim() {
+        return this.breadcrumbDim;
+    }
+
+    private boolean isDisposableNavItem(ItemStack st) {
+        if (st.isEmpty() || isGregWand(st)) return false;
+        return st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)
+                || st.is(Items.DIRT) || st.is(Items.COARSE_DIRT)
+                || st.is(Items.NETHERRACK) || st.is(Items.TUFF)
+                || st.is(Items.ANDESITE) || st.is(Items.DIORITE) || st.is(Items.GRANITE)
+                || st.is(Items.STONE) || st.is(Items.DEEPSLATE)
+                || st.is(Items.BASALT) || st.is(Items.BLACKSTONE);
+    }
+
+    boolean hasDisposableNavBlocks() {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            if (isDisposableNavItem(this.inventory.getItem(i))) {
+                return true;
+            }
         }
+        return false;
+    }
+
+    boolean consumeDisposableNavBlock(BlockPos placePos) {
+        BlockState existing = this.level().getBlockState(placePos);
+        if (!existing.canBeReplaced() && existing.getFluidState().isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!isDisposableNavItem(st) || !(st.getItem() instanceof BlockItem bi)) {
+                continue;
+            }
+            BlockState placeState = bi.getBlock().defaultBlockState();
+            this.level().setBlock(placePos, placeState, 3);
+            st.shrink(1);
+            this.inventory.setChanged();
+            this.playSound(placeState.getSoundType().getPlaceSound(), 0.7f, 1.0f);
+            this.swing(InteractionHand.OFF_HAND);
+            return true;
+        }
+        return false;
+    }
+
+    boolean canBreakNavBlock(BlockPos pos, BlockState st) {
+        if (st.isAir() || st.getDestroySpeed(this.level(), pos) < 0.0f) {
+            return false;
+        }
+        if (this.level().getBlockEntity(pos) != null) {
+            return false;
+        }
+        Block b = st.getBlock();
+        boolean natural = b == Blocks.STONE || b == Blocks.DEEPSLATE || b == Blocks.TUFF
+                || b == Blocks.ANDESITE || b == Blocks.DIORITE || b == Blocks.GRANITE
+                || b == Blocks.CALCITE || b == Blocks.DRIPSTONE_BLOCK
+                || b == Blocks.DIRT || b == Blocks.COARSE_DIRT || b == Blocks.GRASS_BLOCK
+                || b == Blocks.GRAVEL || b == Blocks.SAND || b == Blocks.SANDSTONE
+                || b == Blocks.CLAY || b == Blocks.NETHERRACK
+                || b == Blocks.BASALT || b == Blocks.BLACKSTONE;
+        if (!natural) {
+            return false;
+        }
+        if (this.homePos != null && pos.distSqr(this.homePos) <= 144.0) {
+            return false;
+        }
+        if (isInsideBuildArea(pos)) {
+            return false;
+        }
+        if (hasValidBuildZone()) {
+            int minX = Math.min(this.zonePos1.getX(), this.zonePos2.getX());
+            int maxX = Math.max(this.zonePos1.getX(), this.zonePos2.getX());
+            int minZ = Math.min(this.zonePos1.getZ(), this.zonePos2.getZ());
+            int maxZ = Math.max(this.zonePos1.getZ(), this.zonePos2.getZ());
+            if (pos.getX() >= minX && pos.getX() <= maxX && pos.getZ() >= minZ && pos.getZ() <= maxZ) {
+                return false;
+            }
+        }
+        for (Direction dir : Direction.values()) {
+            BlockPos nb = pos.relative(dir);
+            if (this.level().getFluidState(nb).is(FluidTags.LAVA)
+                    || this.level().getFluidState(nb).is(FluidTags.WATER)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void breakNavBlockWithDrops(ServerLevel sl, BlockPos pos, BlockState st, Player owner) {
+        List<ItemStack> drops = Block.getDrops(st, sl, pos, sl.getBlockEntity(pos), this, this.getMainHandItem());
+        sl.destroyBlock(pos, false, this);
+        for (ItemStack d : drops) {
+            if (d.isEmpty()) continue;
+            ItemStack rem = this.inventory.addItem(d);
+            if (!rem.isEmpty()) {
+                this.spawnAtLocation(rem);
+            }
+        }
+        syncSafeFoodCount();
+        damageMainHandTool(1, owner);
     }
 
     private NavStatus navigateTowardTarget(BlockPos targetPos, int reachAccuracy, double speed) {
+        boolean allowModify = (this.mode == Mode.GO_HOME
+                || this.mode == Mode.DELIVERING
+                || this.mode == Mode.FOLLOW
+                || this.mode == Mode.GO_CONTEXT_POS
+                || this.mode == Mode.MINE_ORE
+                || this.mode == Mode.SMELT);
+
+        if (this.baritoneNav.isActive() && this.baritoneNav.isActiveFor(targetPos)) {
+            this.getNavigation().stop();
+            GregNavigator.Status st = this.baritoneNav.tickMove(
+                    this, targetPos, Math.max(1, reachAccuracy), speed, allowModify, getOwner());
+            return st == GregNavigator.Status.BLOCKED ? NavStatus.BLOCKED : NavStatus.MOVING;
+        }
+
+        BlockPos originNow = this.blockPosition();
+        boolean shortFlat = originNow.distSqr(targetPos) <= 32.0 * 32.0
+                && Math.abs(targetPos.getY() - originNow.getY()) <= 3;
+
+        if (!shortFlat) {
+            this.getNavigation().stop();
+            GregNavigator.Status st = this.baritoneNav.tickMove(
+                    this, targetPos, Math.max(1, reachAccuracy), speed, allowModify, getOwner());
+            return st == GregNavigator.Status.BLOCKED ? NavStatus.BLOCKED : NavStatus.MOVING;
+        }
+
         if (this.repathCooldown > 0) {
             this.repathCooldown--;
         }
@@ -1794,121 +2078,49 @@ public class GregEntity extends PathfinderMob {
                 this.repathCooldown = 0;
             } else {
                 this.stuckTicks = 0;
-                this.noPathStrikes = 0;
             }
         }
 
-        if (this.activeDetourPos != null) {
-            double detourDistSq = this.distanceToSqr(Vec3.atCenterOf(this.activeDetourPos));
-            if (detourDistSq < 4.0) {
-                this.activeDetourPos = null;
-                this.repathCooldown = 0;
-                this.stuckTicks = 0;
-            } else if (this.stuckTicks >= 40) {
-                rememberDetour(this.activeDetourPos);
-                this.activeDetourPos = null;
-                this.repathCooldown = 0;
-                this.noPathStrikes++;
-            }
-        }
-
-        if (this.stuckTicks >= MAX_STUCK_TICKS) {
-            this.stuckTicks = 0;
-            this.noPathStrikes++;
-            if (this.noPathStrikes >= MAX_NO_PATH_STRIKES) {
-                this.getNavigation().stop();
-                this.activeDetourPos = null;
-                return NavStatus.BLOCKED;
-            }
+        if (this.stuckTicks >= 35) {
+            this.getNavigation().stop();
+            GregNavigator.Status st = this.baritoneNav.tickMove(
+                    this, targetPos, Math.max(1, reachAccuracy), speed, allowModify, getOwner());
+            return st == GregNavigator.Status.BLOCKED ? NavStatus.BLOCKED : NavStatus.MOVING;
         }
 
         if (this.repathCooldown <= 0 || this.getNavigation().isDone()) {
             Path direct = this.getNavigation().createPath(targetPos, reachAccuracy);
             if (direct != null && direct.canReach()) {
-                this.activeDetourPos = null;
-                this.noPathStrikes = 0;
                 this.getNavigation().moveTo(direct, speed);
                 this.repathCooldown = REPATH_INTERVAL;
                 return NavStatus.MOVING;
             }
-
-            Path detour = findDetourPathToward(targetPos);
-            if (detour != null) {
-                this.getNavigation().moveTo(detour, speed);
-                this.repathCooldown = REPATH_INTERVAL;
-                return NavStatus.MOVING;
-            }
-
             this.getNavigation().stop();
-            this.activeDetourPos = null;
-            this.noPathStrikes++;
-            this.repathCooldown = REPATH_INTERVAL;
-            if (this.noPathStrikes >= MAX_NO_PATH_STRIKES) {
-                return NavStatus.BLOCKED;
-            }
+            GregNavigator.Status st = this.baritoneNav.tickMove(
+                    this, targetPos, Math.max(1, reachAccuracy), speed, allowModify, getOwner());
+            return st == GregNavigator.Status.BLOCKED ? NavStatus.BLOCKED : NavStatus.MOVING;
         }
 
         return NavStatus.MOVING;
     }
 
-    private Path findDetourPathToward(BlockPos targetPos) {
-        BlockPos origin = this.blockPosition();
-        double currentDistSq = origin.distSqr(targetPos);
-
-        Path closer = searchDetourCandidate(origin, targetPos, currentDistSq - 2.0);
-        if (closer != null) {
-            return closer;
+    private void tickBreadcrumbs() {
+        if (this.tickCount % 20 != 0) return;
+        String currentDim = this.level().dimension().location().toString();
+        if (!currentDim.equals(this.breadcrumbDim)) {
+            this.returnBreadcrumbs.clear();
+            this.breadcrumbDim = currentDim;
         }
-
-        return searchDetourCandidate(origin, targetPos, currentDistSq + 36.0);
-    }
-
-    private Path searchDetourCandidate(BlockPos origin, BlockPos targetPos, double maxAllowedDistSq) {
-        Path bestPath = null;
-        BlockPos bestTarget = null;
-        double bestScore = maxAllowedDistSq;
-
-        int[] radii = {5, 9, 14};
-        int[] dyOffsets = {0, 1, -1, 2, -2, 3, -3};
-
-        for (int r : radii) {
-            for (int angleIdx = 0; angleIdx < 12; angleIdx++) {
-                double angle = (Math.PI * 2.0 * angleIdx) / 12.0;
-                int dx = (int) Math.round(Math.cos(angle) * r);
-                int dz = (int) Math.round(Math.sin(angle) * r);
-
-                for (int dy : dyOffsets) {
-                    BlockPos candidate = origin.offset(dx, dy, dz);
-                    if (isBlacklisted(candidate) || isRecentDetour(candidate)) continue;
-                    if (!isStandableSpot(candidate)) continue;
-
-                    double distToTarget = candidate.distSqr(targetPos);
-                    if (distToTarget >= bestScore) continue;
-
-                    Path path = this.getNavigation().createPath(candidate, 0);
-                    if (path != null && path.canReach()) {
-                        bestScore = distToTarget;
-                        bestPath = path;
-                        bestTarget = candidate;
-                    }
-                }
+        if (!this.onGround()) return;
+        BlockPos cur = this.blockPosition();
+        if (!isStandableSpot(cur)) return;
+        BlockPos last = this.returnBreadcrumbs.peekLast();
+        if (last == null || cur.distSqr(last) >= 36.0) {
+            this.returnBreadcrumbs.addLast(cur.immutable());
+            while (this.returnBreadcrumbs.size() > 80) {
+                this.returnBreadcrumbs.removeFirst();
             }
         }
-
-        if (bestPath != null && bestTarget != null) {
-            this.activeDetourPos = bestTarget.immutable();
-            rememberDetour(bestTarget);
-        }
-        return bestPath;
-    }
-
-    private boolean isRecentDetour(BlockPos pos) {
-        for (BlockPos prev : this.recentDetours) {
-            if (prev.distSqr(pos) < 6.0) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean isStandableSpot(BlockPos pos) {
@@ -1937,11 +2149,16 @@ public class GregEntity extends PathfinderMob {
         return score;
     }
 
+    private void syncGearScore() {
+        this.lastGearScore = computeGearScore();
+    }
+
     private void tickOwnerAndWorldReactions(Player owner, boolean inCombat) {
         boolean isNightNow = (this.level().getDayTime() % 24000L) >= 13000L && (this.level().getDayTime() % 24000L) <= 23000L;
         boolean inCaveNow = this.level().dimension() == Level.OVERWORLD
                 && this.blockPosition().getY() < 48
-                && !this.level().canSeeSky(this.blockPosition());
+                && !this.level().canSeeSky(this.blockPosition())
+                && !isAtHome();
         boolean inNetherNow = this.level().dimension() == Level.NETHER;
         boolean inEndNow = this.level().dimension() == Level.END;
 
@@ -2083,10 +2300,17 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
-        if (this.level().isThundering() && this.random.nextInt(2) == 0) {
-            chat(owner, GregSpeech.ambientThunder());
-            this.ambientCooldown = 2200;
-            return;
+        if (this.level().isThundering()) {
+            if (!isUnderRoof() && this.random.nextInt(2) == 0) {
+                chat(owner, GregSpeech.ambientThunder());
+                this.ambientCooldown = 2200;
+                return;
+            }
+            if (isIndoors() && this.random.nextInt(3) == 0) {
+                chat(owner, GregSpeech.ambientThunderIndoors());
+                this.ambientCooldown = 2400;
+                return;
+            }
         }
 
         long dayTime = this.level().getDayTime() % 24000L;
@@ -2096,10 +2320,17 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
-        if (this.level().isRaining() && this.random.nextInt(3) == 0) {
-            chat(owner, GregSpeech.ambientRain());
-            this.ambientCooldown = 2400;
-            return;
+        if (this.level().isRaining()) {
+            if (!isUnderRoof() && this.random.nextInt(3) == 0) {
+                chat(owner, GregSpeech.ambientRain());
+                this.ambientCooldown = 2400;
+                return;
+            }
+            if (isIndoors() && this.random.nextInt(4) == 0) {
+                chat(owner, GregSpeech.ambientRainIndoors());
+                this.ambientCooldown = 2400;
+                return;
+            }
         }
 
         if ((this.mode == Mode.STAY || this.mode == Mode.FOLLOW) && this.random.nextInt(2) == 0) {
@@ -2366,6 +2597,7 @@ public class GregEntity extends PathfinderMob {
 
         held.hurtAndBreak(amount, this, EquipmentSlot.MAINHAND);
         syncEntityToEquipment();
+        syncGearScore();
 
         ItemStack after = this.getMainHandItem();
         if (after.isEmpty()) {
@@ -2457,6 +2689,10 @@ public class GregEntity extends PathfinderMob {
         }
         if (this.tickCount % 100 == 0 && !this.recentEvents.isEmpty()) {
             cleanupExpiredEvents();
+        }
+
+        if (this.tickCount % 5 == 0) {
+            this.baritoneNav.tickAutoCloseDoors(this);
         }
 
         Player owner = this.getOwner();
@@ -2551,6 +2787,8 @@ public class GregEntity extends PathfinderMob {
         GregDialogueEngine.tickSituationalChatter(this, owner, inCombat);
         GregDialogueEngine.tickEchoSpots(this, owner, inCombat);
         tickAutoTorches(owner, inCombat);
+        tickWandZoneParticles(owner);
+        tickBreadcrumbs();
 
         if (this.wasInCombat && !inCombat) {
             resetNavigationState();
@@ -2569,6 +2807,22 @@ public class GregEntity extends PathfinderMob {
         if (this.mode == Mode.MINE_ORE) {
             if (!inCombat) {
                 tickMineOre(owner);
+            } else {
+                clearBreakProgress();
+            }
+            return;
+        }
+
+        if (this.mode == Mode.SMELT) {
+            if (!inCombat) {
+                tickSmelt(owner);
+            }
+            return;
+        }
+
+        if (this.mode == Mode.BUILD) {
+            if (!inCombat) {
+                tickBuild(owner);
             } else {
                 clearBreakProgress();
             }
@@ -2717,6 +2971,7 @@ public class GregEntity extends PathfinderMob {
             if ("WEAPON".equals(this.pendingBargainReason) && isWeapon) {
                 ItemStack prev = this.equipment.getItem(4).copy();
                 this.equipment.setItem(4, st.split(1));
+                syncGearScore();
                 if (!prev.isEmpty()) addToBackpackOrDrop(prev);
                 if (st.isEmpty()) itemEntity.discard();
                 this.playSound(SoundEvents.ITEM_PICKUP, 0.7f, 1.0f);
@@ -2739,7 +2994,7 @@ public class GregEntity extends PathfinderMob {
         // Приоритет 1: моб, который прямо сейчас таргетит или недавно бил владельца (кроме Creeper)
         List<Mob> nearOwner = this.level().getEntitiesOfClass(
                 Mob.class,
-                owner.getBoundingBox().inflate(16.0),
+                owner.getBoundingBox().inflate(24.0),
                 m -> m.isAlive() && !(m instanceof Creeper) && m != this && !m.getUUID().equals(this.ownerUuid)
         );
         LivingEntity ownerLastHurtBy = (owner.tickCount - owner.getLastHurtByMobTimestamp() <= 100)
@@ -2774,7 +3029,7 @@ public class GregEntity extends PathfinderMob {
         // Приоритет 2: дальнобойные угрозы рядом с владельцем
         List<Monster> ranged = this.level().getEntitiesOfClass(
                 Monster.class,
-                owner.getBoundingBox().inflate(14.0),
+                owner.getBoundingBox().inflate(20.0),
                 m -> m.isAlive()
                         && (m instanceof AbstractSkeleton || m instanceof Pillager || m instanceof Witch)
                         && this.hasLineOfSight(m)
@@ -2789,11 +3044,11 @@ public class GregEntity extends PathfinderMob {
         if (selfAttacker != null && selfAttacker.isAlive()
                 && !(selfAttacker instanceof Creeper)
                 && !selfAttacker.getUUID().equals(this.ownerUuid)
-                && this.distanceToSqr(selfAttacker) <= 256.0) {
+                && this.distanceToSqr(selfAttacker) <= 576.0) {
             return selfAttacker;
         }
 
-        double radius = (this.mode == Mode.GUARD) ? 14.0 : 10.0;
+        double radius = (this.mode == Mode.GUARD) ? 24.0 : 14.0;
         List<Monster> monsters = this.level().getEntitiesOfClass(
                 Monster.class,
                 this.getBoundingBox().inflate(radius),
@@ -2835,11 +3090,6 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
-        if (distSq <= 64.0 && this.activeDetourPos == null && !this.getNavigation().isInProgress()) {
-            this.followBlockedTicks = 0;
-            return;
-        }
-
         if (this.followRetryCooldown > 0) {
             this.followRetryCooldown--;
             return;
@@ -2853,7 +3103,7 @@ public class GregEntity extends PathfinderMob {
                 chat(owner, GregSpeech.followBlocked());
                 this.followBlockedNotified = true;
             }
-        } else if (this.getNavigation().isInProgress()) {
+        } else if (this.getNavigation().isInProgress() || this.baritoneNav.isActive()) {
             this.followBlockedTicks = 0;
             this.followBlockedNotified = false;
         }
@@ -2911,7 +3161,7 @@ public class GregEntity extends PathfinderMob {
                 || !isStandableSpot(this.fishingStandPos)) {
             clearFishingState();
             if (this.searchCooldown <= 0) {
-                FishingSpot spot = findFishingSpot(28);
+                FishingSpot spot = findFishingSpot(44);
                 if (spot == null) {
                     if (this.fishCaught > 0) {
                         finishFishing(owner, GregSpeech.fishPartial(this.fishCaught));
@@ -2962,7 +3212,6 @@ public class GregEntity extends PathfinderMob {
         }
 
         this.stuckTicks = 0;
-        this.noPathStrikes = 0;
         this.failedTargetsInRow = 0;
         this.getNavigation().stop();
         this.getLookControl().setLookAt(
@@ -3159,11 +3408,11 @@ public class GregEntity extends PathfinderMob {
     private FishingSpot findFishingSpot(int radius) {
         BlockPos origin = this.blockPosition();
         int nearRadius = Math.min(radius, 12);
-        FishingSpot best = scanFishingSpotPass(origin, nearRadius, -4, 4);
+        FishingSpot best = scanFishingSpotPass(origin, nearRadius, -10, 6);
         if (best != null) {
             return best;
         }
-        return scanFishingSpotPass(origin, radius, -5, 5);
+        return scanFishingSpotPass(origin, radius, -16, 10);
     }
 
     private FishingSpot scanFishingSpotPass(BlockPos origin, int radius, int minDy, int maxDy) {
@@ -3301,7 +3550,7 @@ public class GregEntity extends PathfinderMob {
         if (this.currentLogPos == null || !this.level().getBlockState(this.currentLogPos).is(BlockTags.LOGS)) {
             clearCurrentChopTarget();
             if (this.searchCooldown <= 0) {
-                BlockPos found = findNearestLog(40);
+                BlockPos found = findNearestLog(52);
                 if (found == null) {
                     if (this.woodCollected > 0) {
                         finishChopping(owner, GregSpeech.chopPartial(this.woodCollected));
@@ -3319,6 +3568,7 @@ public class GregEntity extends PathfinderMob {
                 this.chopProgress = 0;
 
                 BlockState logState = this.level().getBlockState(found);
+                ensureAxeEquipped();
                 ItemStack held = this.getMainHandItem();
                 float toolSpeed = held.isEmpty() ? 1.0f : Math.max(1.0f, held.getDestroySpeed(logState));
                 int ticksPerLog = Math.max(4, Math.round(14.0f / toolSpeed));
@@ -3356,7 +3606,6 @@ public class GregEntity extends PathfinderMob {
 
         if (blockingPos != null && this.level().getBlockState(blockingPos).is(BlockTags.LEAVES)) {
             this.stuckTicks = 0;
-            this.noPathStrikes = 0;
             if (this.currentLeafPos == null || !this.currentLeafPos.equals(blockingPos)) {
                 clearBreakProgress();
                 this.currentLeafPos = blockingPos;
@@ -3381,7 +3630,6 @@ public class GregEntity extends PathfinderMob {
         }
 
         this.stuckTicks = 0;
-        this.noPathStrikes = 0;
         this.getNavigation().stop();
         this.getLookControl().setLookAt(
                 this.currentLogPos.getX() + 0.5,
@@ -3555,7 +3803,7 @@ public class GregEntity extends PathfinderMob {
         boolean chestOk = this.linkedChestPos != null
                 && this.level().hasChunkAt(this.linkedChestPos)
                 && getContainerAt(this.linkedChestPos) != null
-                && this.distanceToSqr(Vec3.atCenterOf(this.linkedChestPos)) <= 6400.0;
+                && this.distanceToSqr(Vec3.atCenterOf(this.linkedChestPos)) <= 25600.0;
         if (remaining <= 0 || !chestOk || this.mineTripCount >= 6) {
             finishMining(owner, GregSpeech.mineInvFull(this.oresCollected));
             return;
@@ -3623,6 +3871,24 @@ public class GregEntity extends PathfinderMob {
         return empty;
     }
 
+    private boolean evictOneJunkSlotForCraft() {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty() || isGregWand(st)) continue;
+            if (st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)
+                    || st.is(Items.DIRT) || st.is(Items.GRAVEL)
+                    || st.is(Items.NETHERRACK) || st.is(Items.ANDESITE)
+                    || st.is(Items.DIORITE) || st.is(Items.GRANITE)
+                    || st.is(Items.TUFF)) {
+                this.spawnAtLocation(st.copy());
+                this.inventory.setItem(i, ItemStack.EMPTY);
+                this.inventory.setChanged();
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean craftTorchBatch() {
         int coalSlot = -1;
         int stickSlot = -1;
@@ -3642,12 +3908,18 @@ public class GregEntity extends PathfinderMob {
         if (stickSlot != -1) {
             freedSlots += (this.inventory.getItem(stickSlot).getCount() == 1 ? 1 : 0);
             int needed = canStackIntoExisting(Items.TORCH, 4) ? 0 : 1;
+            if (emptySlots + freedSlots < needed && evictOneJunkSlotForCraft()) {
+                emptySlots = countEmptyBackpackSlots();
+            }
             if (emptySlots + freedSlots < needed) return false;
             this.inventory.getItem(stickSlot).shrink(1);
         } else {
             freedSlots += (this.inventory.getItem(plankSlot).getCount() == 2 ? 1 : 0);
             int needed = (canStackIntoExisting(Items.TORCH, 4) ? 0 : 1)
                     + (canStackIntoExisting(Items.STICK, 3) ? 0 : 1);
+            while (emptySlots + freedSlots < needed && evictOneJunkSlotForCraft()) {
+                emptySlots = countEmptyBackpackSlots();
+            }
             if (emptySlots + freedSlots < needed) return false;
             this.inventory.getItem(plankSlot).shrink(2);
             ItemStack spare = this.inventory.addItem(new ItemStack(Items.STICK, 3));
@@ -3660,19 +3932,23 @@ public class GregEntity extends PathfinderMob {
         return true;
     }
 
-    private boolean tryCraftTorches(Player owner) {
-        if (this.torchCraftCooldown > 0) return false;
+    private boolean tryCraftTorches(Player owner, boolean ignoreCooldown, boolean announceChat) {
+        if (!ignoreCooldown && this.torchCraftCooldown > 0) return false;
         boolean crafted = craftTorchBatch();
         if (crafted) {
             craftTorchBatch();
             this.playSound(SoundEvents.WOOD_PLACE, 0.6f, 1.2f);
             this.swing(InteractionHand.OFF_HAND);
             syncSafeFoodCount();
-            chat(owner, GregSpeech.torchesCrafted());
+            if (announceChat) {
+                chat(owner, GregSpeech.torchesCrafted());
+            }
             this.torchCraftCooldown = 60;
             return true;
         }
-        this.torchCraftCooldown = 100;
+        if (!ignoreCooldown) {
+            this.torchCraftCooldown = 100;
+        }
         return false;
     }
 
@@ -3772,6 +4048,7 @@ public class GregEntity extends PathfinderMob {
         clearFishingState();
         clearMiningState();
         clearHuntingState();
+        clearSmeltAndBuildState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -3817,6 +4094,7 @@ public class GregEntity extends PathfinderMob {
         this.inventory.setChanged();
         this.equipment.setItem(4, weaponCopy);
         syncSafeFoodCount();
+        syncGearScore();
     }
 
     private boolean isHuntLootStack(ItemStack st) {
@@ -3840,7 +4118,7 @@ public class GregEntity extends PathfinderMob {
     private Animal findNearestPrey(Player owner) {
         List<Animal> near = this.level().getEntitiesOfClass(
                 Animal.class,
-                this.getBoundingBox().inflate(20.0),
+                this.getBoundingBox().inflate(24.0),
                 this::isValidHuntPrey
         );
         if (!near.isEmpty()) {
@@ -3849,7 +4127,7 @@ public class GregEntity extends PathfinderMob {
         }
         List<Animal> far = this.level().getEntitiesOfClass(
                 Animal.class,
-                this.getBoundingBox().inflate(36.0),
+                this.getBoundingBox().inflate(64.0),
                 this::isValidHuntPrey
         );
         if (!far.isEmpty()) {
@@ -3859,7 +4137,7 @@ public class GregEntity extends PathfinderMob {
         if (owner != null && owner.level() == this.level()) {
             List<Animal> nearOwner = this.level().getEntitiesOfClass(
                     Animal.class,
-                    owner.getBoundingBox().inflate(20.0),
+                    owner.getBoundingBox().inflate(32.0),
                     this::isValidHuntPrey
             );
             if (!nearOwner.isEmpty()) {
@@ -3874,9 +4152,9 @@ public class GregEntity extends PathfinderMob {
         BlockPos origin = this.blockPosition();
         BlockPos best = null;
         double bestDistSq = Double.MAX_VALUE;
-        for (int dx = -14; dx <= 14; dx++) {
-            for (int dz = -14; dz <= 14; dz++) {
-                for (int dy = -4; dy <= 4; dy++) {
+        for (int dx = -24; dx <= 24; dx++) {
+            for (int dz = -24; dz <= 24; dz++) {
+                for (int dy = -5; dy <= 5; dy++) {
                     BlockPos p = origin.offset(dx, dy, dz);
                     if (isBlacklisted(p)) continue;
                     BlockState st = this.level().getBlockState(p);
@@ -3915,10 +4193,10 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
-        // A. Подбираем выпавшую еду и дроп животных в радиусе 12 блоков
+        // A. Подбираем выпавшую еду и дроп животных в радиусе 20 блоков
         List<ItemEntity> drops = this.level().getEntitiesOfClass(
                 ItemEntity.class,
-                this.getBoundingBox().inflate(12.0),
+                this.getBoundingBox().inflate(20.0),
                 e -> e.isAlive() && !this.unreachableDrops.contains(e.getUUID()) && isHuntLootStack(e.getItem())
         );
         if (!drops.isEmpty()) {
@@ -4525,7 +4803,7 @@ public class GregEntity extends PathfinderMob {
         if (this.mineReturnPos != null) {
             this.mineReturnTicks++;
             double retDistSq = this.distanceToSqr(Vec3.atCenterOf(this.mineReturnPos));
-            boolean giveUp = this.mineReturnTicks > 1200;
+            boolean giveUp = this.mineReturnTicks > 2400;
             if (retDistSq > 9.0 && !giveUp) {
                 NavStatus retStatus = navigateTowardTarget(this.mineReturnPos, 2, 1.2);
                 if (retStatus != NavStatus.BLOCKED) {
@@ -4739,7 +5017,6 @@ public class GregEntity extends PathfinderMob {
         this.mineNoProgressTicks = 0;
         this.mineApproachBestDistSq = Double.MAX_VALUE;
         this.stuckTicks = 0;
-        this.noPathStrikes = 0;
         this.failedTargetsInRow = 0;
         this.getNavigation().stop();
         this.getLookControl().setLookAt(
@@ -5147,28 +5424,28 @@ public class GregEntity extends PathfinderMob {
             return veinTarget;
         }
 
-        // 2. Ближний проход вокруг Грега (10, dy -5..+6), затем дальний (16, dy -6..+8)
+        // 2. Ближний проход вокруг Грега (10, dy -5..+6), затем дальний (24, dy -8..+10)
         OreTarget near = scanOrePass(this.blockPosition(), 10, -5, 6, held, owner, pathCache, pathBudget);
         if (near != null) {
             return near;
         }
-        OreTarget far = scanOrePass(this.blockPosition(), 16, -6, 8, held, owner, pathCache, pathBudget);
+        OreTarget far = scanOrePass(this.blockPosition(), 24, -8, 10, held, owner, pathCache, pathBudget);
         if (far != null) {
             return far;
         }
 
         // 3. Если рядом с игроком в том же измерении есть достижимая руда — проверяем и вокруг него
         if (owner != null && owner.level() == this.level()
-                && this.distanceToSqr(owner) <= 900.0
+                && this.distanceToSqr(owner) <= 2304.0
                 && this.blockPosition().distSqr(owner.blockPosition()) > 36.0) {
-            OreTarget nearOwner = scanOrePass(owner.blockPosition(), 10, -5, 6, held, owner, pathCache, pathBudget);
+            OreTarget nearOwner = scanOrePass(owner.blockPosition(), 14, -6, 8, held, owner, pathCache, pathBudget);
             if (nearOwner != null) {
                 return nearOwner;
             }
         }
 
         if (this.currentOreFilter != OreFilter.ANY) {
-            if (hasMatchingOreForWeakPick(16, -6, 8, held)) {
+            if (hasMatchingOreForWeakPick(24, -8, 10, held)) {
                 warnWeakPickaxe(owner, this.currentOreFilter.labelRu());
             }
         }
@@ -5254,21 +5531,1180 @@ public class GregEntity extends PathfinderMob {
     // АВТО-ФАКЕЛЫ (ТОЛЬКО ИЗ РЮКЗАКА / ЛЕВОЙ РУКИ ГРЕГА)
     // =========================================================================
 
-    private void tickAutoTorches(Player owner, boolean inCombat) {
-        if (!this.autoTorchesEnabled || inCombat || isOnStrike() || this.mode == Mode.STAY) {
+    // =========================================================================
+    // ЖЕЗЛ ГРЕГА: УПРАВЛЕНИЕ, ПРИВЯЗКА ПЕЧИ И ЗОНЫ, ПЛАВКА И МИНИ-СТРОИТЕЛЬ
+    // =========================================================================
+
+    public static ItemStack createGregWand() {
+        return new ItemStack(GregMod.GREG_WAND, 1);
+    }
+
+    public static boolean isGregWand(ItemStack stack) {
+        return !stack.isEmpty() && stack.is(GregMod.GREG_WAND);
+    }
+
+    public boolean hasWandInOwnContainers() {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            if (isGregWand(this.inventory.getItem(i))) return true;
+        }
+        for (int i = 0; i < this.equipment.getContainerSize(); i++) {
+            if (isGregWand(this.equipment.getItem(i))) return true;
+        }
+        return false;
+    }
+
+    public static boolean playerHasWand(Player player) {
+        if (player == null) return false;
+        if (isGregWand(player.containerMenu.getCarried())) return true;
+        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+            if (isGregWand(player.getInventory().getItem(i))) return true;
+        }
+        return false;
+    }
+
+    public void ensureWandInBackpack(Player owner) {
+        if (hasWandInOwnContainers() || playerHasWand(owner)) {
             return;
         }
-        if (this.tickCount % 10 != 0 || this.torchPlaceCooldown > 0) {
+        for (int i = this.inventory.getContainerSize() - 1; i >= 0; i--) {
+            if (this.inventory.getItem(i).isEmpty()) {
+                this.inventory.setItem(i, createGregWand());
+                this.inventory.setChanged();
+                return;
+            }
+        }
+    }
+
+    public BlockPos getLinkedFurnacePos() {
+        return this.linkedFurnacePos;
+    }
+
+    public void setLinkedFurnacePos(BlockPos pos) {
+        this.linkedFurnacePos = pos == null ? null : pos.immutable();
+    }
+
+    public void setHomePosDirect(BlockPos pos, ResourceLocation dim) {
+        this.homePos = pos == null ? null : pos.immutable();
+        this.homeDimension = dim;
+    }
+
+    public BlockPos getZonePos1() { return this.zonePos1; }
+    public BlockPos getZonePos2() { return this.zonePos2; }
+
+    public void clearBuildZone() {
+        this.zonePos1 = null;
+        this.zonePos2 = null;
+        this.zoneDimension = null;
+    }
+
+    public boolean hasValidBuildZone() {
+        return this.zonePos1 != null
+                && this.zonePos2 != null
+                && (this.zoneDimension == null || this.zoneDimension.equals(this.level().dimension().location()));
+    }
+
+    public String getZoneSummaryText() {
+        if (this.zonePos1 == null) return "не задана";
+        if (this.zonePos2 == null) {
+            return "т.1 " + this.zonePos1.getX() + " " + this.zonePos1.getY() + " " + this.zonePos1.getZ();
+        }
+        int w = Math.abs(this.zonePos2.getX() - this.zonePos1.getX()) + 1;
+        int d = Math.abs(this.zonePos2.getZ() - this.zonePos1.getZ()) + 1;
+        int y = Math.min(this.zonePos1.getY(), this.zonePos2.getY());
+        return w + "×" + d + " (Y=" + y + ")";
+    }
+
+    public void markZoneCorner(BlockPos pos, ResourceLocation dim, Player player) {
+        if (this.zonePos1 == null || this.zonePos2 != null
+                || (this.zoneDimension != null && !this.zoneDimension.equals(dim))) {
+            this.zonePos1 = pos.immutable();
+            this.zonePos2 = null;
+            this.zoneDimension = dim;
+            chat(player, GregSpeech.wandPoint1(pos.getX(), pos.getY(), pos.getZ()));
             return;
         }
-        BlockPos feetPos = this.blockPosition();
-        Level level = this.level();
-        // Критично: не ставить факелы днём на улице
-        if (level.getBrightness(LightLayer.BLOCK, feetPos) > 7
-                || level.getMaxLocalRawBrightness(feetPos) > 7) {
+        int w = Math.abs(pos.getX() - this.zonePos1.getX()) + 1;
+        int d = Math.abs(pos.getZ() - this.zonePos1.getZ()) + 1;
+        if (w > 25 || d > 25) {
+            chat(player, GregSpeech.wandZoneTooBig(w, d));
+            return;
+        }
+        this.zonePos2 = pos.immutable();
+        int y = Math.min(this.zonePos1.getY(), this.zonePos2.getY());
+        chat(player, GregSpeech.wandPoint2(w, d, y));
+    }
+
+    private void saveFurnaceAndZone(CompoundTag tag) {
+        if (this.linkedFurnacePos != null) {
+            tag.putInt("FurnaceX", this.linkedFurnacePos.getX());
+            tag.putInt("FurnaceY", this.linkedFurnacePos.getY());
+            tag.putInt("FurnaceZ", this.linkedFurnacePos.getZ());
+        }
+        if (this.zonePos1 != null) {
+            tag.putInt("Zone1X", this.zonePos1.getX());
+            tag.putInt("Zone1Y", this.zonePos1.getY());
+            tag.putInt("Zone1Z", this.zonePos1.getZ());
+        }
+        if (this.zonePos2 != null) {
+            tag.putInt("Zone2X", this.zonePos2.getX());
+            tag.putInt("Zone2Y", this.zonePos2.getY());
+            tag.putInt("Zone2Z", this.zonePos2.getZ());
+        }
+        if (this.zoneDimension != null) {
+            tag.putString("ZoneDim", this.zoneDimension.toString());
+        }
+    }
+
+    private void loadFurnaceAndZone(CompoundTag tag) {
+        if (tag.contains("FurnaceX") && tag.contains("FurnaceY") && tag.contains("FurnaceZ")) {
+            this.linkedFurnacePos = new BlockPos(tag.getInt("FurnaceX"), tag.getInt("FurnaceY"), tag.getInt("FurnaceZ"));
+        }
+        if (tag.contains("Zone1X") && tag.contains("Zone1Y") && tag.contains("Zone1Z")) {
+            this.zonePos1 = new BlockPos(tag.getInt("Zone1X"), tag.getInt("Zone1Y"), tag.getInt("Zone1Z"));
+        }
+        if (tag.contains("Zone2X") && tag.contains("Zone2Y") && tag.contains("Zone2Z")) {
+            this.zonePos2 = new BlockPos(tag.getInt("Zone2X"), tag.getInt("Zone2Y"), tag.getInt("Zone2Z"));
+        }
+        if (tag.contains("ZoneDim")) {
+            this.zoneDimension = ResourceLocation.tryParse(tag.getString("ZoneDim"));
+        }
+    }
+
+    private void tickWandZoneParticles(Player owner) {
+        if (this.tickCount % 15 != 0 || this.zonePos1 == null) return;
+        if (!(this.level() instanceof ServerLevel sl)) return;
+        if (this.zoneDimension != null && !this.zoneDimension.equals(sl.dimension().location())) return;
+        boolean holding = isGregWand(owner.getMainHandItem()) || isGregWand(owner.getOffhandItem());
+        if (!holding) return;
+
+        if (this.zonePos2 == null) {
+            sl.sendParticles(ParticleTypes.END_ROD,
+                    this.zonePos1.getX() + 0.5, this.zonePos1.getY() + 1.2, this.zonePos1.getZ() + 0.5,
+                    2, 0.1, 0.2, 0.1, 0.01);
             return;
         }
 
+        int minX = Math.min(this.zonePos1.getX(), this.zonePos2.getX());
+        int maxX = Math.max(this.zonePos1.getX(), this.zonePos2.getX());
+        int minZ = Math.min(this.zonePos1.getZ(), this.zonePos2.getZ());
+        int maxZ = Math.max(this.zonePos1.getZ(), this.zonePos2.getZ());
+        double py = Math.min(this.zonePos1.getY(), this.zonePos2.getY()) + 1.15;
+
+        for (int x = minX; x <= maxX; x += Math.max(1, (maxX - minX) / 8)) {
+            sl.sendParticles(ParticleTypes.END_ROD, x + 0.5, py, minZ + 0.5, 1, 0, 0, 0, 0);
+            sl.sendParticles(ParticleTypes.END_ROD, x + 0.5, py, maxZ + 0.5, 1, 0, 0, 0, 0);
+        }
+        for (int z = minZ; z <= maxZ; z += Math.max(1, (maxZ - minZ) / 8)) {
+            sl.sendParticles(ParticleTypes.END_ROD, minX + 0.5, py, z + 0.5, 1, 0, 0, 0, 0);
+            sl.sendParticles(ParticleTypes.END_ROD, maxX + 0.5, py, z + 0.5, 1, 0, 0, 0, 0);
+        }
+        sl.sendParticles(ParticleTypes.END_ROD, maxX + 0.5, py, maxZ + 0.5, 1, 0, 0, 0, 0);
+    }
+
+    private void clearSmeltAndBuildState() {
+        if (this.level() instanceof ServerLevel sl && this.currentBuildBlock != null) {
+            sl.destroyBlockProgress(this.getId(), this.currentBuildBlock, -1);
+        }
+        this.smeltItemsDone = 0;
+        this.smeltIdleTicks = 0;
+        this.smeltWarnedNoFuel = false;
+        this.buildMin = null;
+        this.buildMax = null;
+        this.currentBuildBlock = null;
+        this.buildProgress = 0;
+        this.buildDuration = 0;
+        this.buildBlocksDone = 0;
+        this.buildSkipped.clear();
+        this.spotBreakTargets.clear();
+        this.activeBuildTask = null;
+        this.activeBuildStandPos = null;
+        this.buildApproachTicks = 0;
+        this.buildStandRetried = false;
+    }
+
+    // --- Плавка и готовка в печке (SMELT) ---
+
+    private BlockPos findNearestFurnace(int radius) {
+        BlockPos origin = this.blockPosition();
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = -4; dy <= 4; dy++) {
+                    BlockPos p = origin.offset(dx, dy, dz);
+                    if (this.level().getBlockEntity(p) instanceof AbstractFurnaceBlockEntity) {
+                        double d = p.distSqr(origin);
+                        if (d < bestDistSq) {
+                            bestDistSq = d;
+                            best = p.immutable();
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    public boolean startSmelting(Player owner) {
+        BlockPos targetFurnace = null;
+        if (this.linkedFurnacePos != null
+                && this.level().hasChunkAt(this.linkedFurnacePos)
+                && this.level().getBlockEntity(this.linkedFurnacePos) instanceof AbstractFurnaceBlockEntity) {
+            targetFurnace = this.linkedFurnacePos;
+        } else {
+            BlockPos found = findNearestFurnace(20);
+            if (found != null) {
+                this.linkedFurnacePos = found;
+                targetFurnace = found;
+            }
+        }
+        if (targetFurnace == null) {
+            chat(owner, GregSpeech.smeltNoFurnace());
+            return false;
+        }
+        if (this.level() instanceof ServerLevel sl
+                && sl.hasChunkAt(targetFurnace)
+                && sl.getBlockEntity(targetFurnace) instanceof AbstractFurnaceBlockEntity furnace) {
+            RecipeType<? extends AbstractCookingRecipe> recipeType = getRecipeTypeForFurnace(furnace);
+            boolean hasAnything = findSmeltableSlot(sl, recipeType) != -1
+                    || !furnace.getItem(0).isEmpty()
+                    || !furnace.getItem(2).isEmpty();
+            if (!hasAnything) {
+                chat(owner, GregSpeech.smeltNothing());
+                return false;
+            }
+        }
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearHuntingState();
+        clearMiningState();
+        clearSmeltAndBuildState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.taskCollectedItems.clear();
+        this.mode = Mode.SMELT;
+        this.setTarget(null);
+        chat(owner, GregSpeech.smeltStart());
+        return true;
+    }
+
+    private RecipeType<? extends AbstractCookingRecipe> getRecipeTypeForFurnace(AbstractFurnaceBlockEntity furnace) {
+        if (furnace instanceof BlastFurnaceBlockEntity) return RecipeType.BLASTING;
+        if (furnace instanceof SmokerBlockEntity) return RecipeType.SMOKING;
+        return RecipeType.SMELTING;
+    }
+
+    private int findSmeltableSlot(ServerLevel sl, RecipeType<? extends AbstractCookingRecipe> recipeType) {
+        int fallbackSlot = -1;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty() || isGregWand(st)) continue;
+            // Сначала сырая руда и еда — не тратим уголь на булыжник/песок, если есть что важнее
+            boolean canSmelt = sl.getRecipeManager()
+                    .getRecipeFor(recipeType, new SingleRecipeInput(st), sl)
+                    .isPresent();
+            if (!canSmelt) continue;
+            boolean isRawOreOrFood = st.is(Items.RAW_IRON) || st.is(Items.RAW_GOLD) || st.is(Items.RAW_COPPER)
+                    || st.get(DataComponents.FOOD) != null;
+            if (isRawOreOrFood) {
+                return i;
+            }
+            if (fallbackSlot == -1 && !st.is(Items.COBBLESTONE) && !st.is(Items.COBBLED_DEEPSLATE)) {
+                fallbackSlot = i;
+            }
+        }
+        return fallbackSlot;
+    }
+
+    private int findFuelSlot() {
+        int coalSlot = -1;
+        int otherFuelSlot = -1;
+        int totalCoal = 0;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty() || isGregWand(st)) continue;
+            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) {
+                totalCoal += st.getCount();
+                if (coalSlot == -1) coalSlot = i;
+            } else if (otherFuelSlot == -1 && AbstractFurnaceBlockEntity.isFuel(st)
+                    && !st.is(Items.LAVA_BUCKET) && !(st.getItem() instanceof FishingRodItem)) {
+                otherFuelSlot = i;
+            }
+        }
+        if (coalSlot != -1 && (totalCoal > 4 || otherFuelSlot == -1)) {
+            return coalSlot;
+        }
+        return otherFuelSlot;
+    }
+
+    private void tickSmelt(Player owner) {
+        if (this.linkedFurnacePos == null) {
+            chat(owner, GregSpeech.smeltNoFurnace());
+            this.mode = Mode.FOLLOW;
+            return;
+        }
+        if (!(this.level() instanceof ServerLevel sl)) return;
+        BlockEntity be = sl.getBlockEntity(this.linkedFurnacePos);
+        if (!(be instanceof AbstractFurnaceBlockEntity furnace)) {
+            if (!sl.hasChunkAt(this.linkedFurnacePos)) {
+                NavStatus st = navigateTowardTarget(this.linkedFurnacePos, 2, 1.2);
+                if (st == NavStatus.BLOCKED) {
+                    chat(owner, GregSpeech.smeltBlocked());
+                    this.mode = Mode.FOLLOW;
+                }
+                return;
+            }
+            chat(owner, GregSpeech.smeltNoFurnace());
+            this.linkedFurnacePos = null;
+            this.mode = Mode.FOLLOW;
+            return;
+        }
+
+        double distSq = this.distanceToSqr(Vec3.atCenterOf(this.linkedFurnacePos));
+        if (distSq > 12.25) {
+            NavStatus status = navigateTowardTarget(this.linkedFurnacePos, 2, 1.2);
+            if (status == NavStatus.BLOCKED) {
+                chat(owner, GregSpeech.smeltBlocked());
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(Vec3.atCenterOf(this.linkedFurnacePos));
+        if (this.tickCount % 10 != 0) return;
+
+        RecipeType<? extends AbstractCookingRecipe> recipeType = getRecipeTypeForFurnace(furnace);
+
+        // 1. Забираем готовое из слота 2
+        ItemStack out = furnace.getItem(2);
+        if (!out.isEmpty()) {
+            int countBefore = out.getCount();
+            this.taskCollectedItems.add(out.getItem());
+            ItemStack rem = this.inventory.addItem(out.copy());
+            int taken = countBefore - rem.getCount();
+            furnace.setItem(2, rem);
+            furnace.setChanged();
+            this.inventory.setChanged();
+            syncSafeFoodCount();
+            this.smeltItemsDone += taken;
+            this.smeltIdleTicks = 0;
+        }
+
+        // 2. Докладываем сырьё в слот 0
+        ItemStack inSlot = furnace.getItem(0);
+        if (inSlot.isEmpty()) {
+            int srcSlot = findSmeltableSlot(sl, recipeType);
+            if (srcSlot != -1) {
+                ItemStack src = this.inventory.getItem(srcSlot);
+                furnace.setItem(0, src.copy());
+                this.inventory.setItem(srcSlot, ItemStack.EMPTY);
+                this.inventory.setChanged();
+                furnace.setChanged();
+                syncSafeFoodCount();
+                this.smeltIdleTicks = 0;
+            }
+        } else if (inSlot.getCount() < inSlot.getMaxStackSize()) {
+            for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+                ItemStack st = this.inventory.getItem(i);
+                if (!st.isEmpty() && !isGregWand(st) && ItemStack.isSameItemSameComponents(st, inSlot)) {
+                    int move = Math.min(st.getCount(), inSlot.getMaxStackSize() - inSlot.getCount());
+                    inSlot.grow(move);
+                    st.shrink(move);
+                    furnace.setItem(0, inSlot);
+                    furnace.setChanged();
+                    this.inventory.setChanged();
+                    syncSafeFoodCount();
+                    break;
+                }
+            }
+        }
+
+        // 3. Подкидываем топливо в слот 1
+        ItemStack fuelSlot = furnace.getItem(1);
+        if (!furnace.getItem(0).isEmpty() && (fuelSlot.isEmpty() || fuelSlot.getCount() < 4)) {
+            int srcFuel = findFuelSlot();
+            if (srcFuel != -1) {
+                ItemStack st = this.inventory.getItem(srcFuel);
+                if (fuelSlot.isEmpty()) {
+                    int move = Math.min(8, st.getCount());
+                    furnace.setItem(1, st.split(move));
+                    furnace.setChanged();
+                    this.inventory.setChanged();
+                    this.smeltWarnedNoFuel = false;
+                } else if (ItemStack.isSameItemSameComponents(st, fuelSlot) && fuelSlot.getCount() < fuelSlot.getMaxStackSize()) {
+                    int move = Math.min(Math.min(8, st.getCount()), fuelSlot.getMaxStackSize() - fuelSlot.getCount());
+                    fuelSlot.grow(move);
+                    st.shrink(move);
+                    furnace.setItem(1, fuelSlot);
+                    furnace.setChanged();
+                    this.inventory.setChanged();
+                    this.smeltWarnedNoFuel = false;
+                }
+            }
+        }
+
+        BlockState fState = sl.getBlockState(this.linkedFurnacePos);
+        boolean isLit = fState.hasProperty(AbstractFurnaceBlock.LIT) && fState.getValue(AbstractFurnaceBlock.LIT);
+        boolean hasInput = !furnace.getItem(0).isEmpty();
+        boolean hasOutput = !furnace.getItem(2).isEmpty();
+        boolean moreSmeltable = findSmeltableSlot(sl, recipeType) != -1;
+
+        if (!hasInput && !hasOutput && !moreSmeltable) {
+            int done = this.smeltItemsDone;
+            clearSmeltAndBuildState();
+            resetNavigationState();
+            if (done > 0) {
+                addTrait(RelationshipTrait.RELIABLE, 1);
+                finishTaskWithDelivery(owner, GregSpeech.smeltDone(done));
+            } else {
+                chat(owner, GregSpeech.smeltNothing());
+                this.mode = Mode.FOLLOW;
+            }
+            return;
+        }
+
+        if (hasInput && !isLit && furnace.getItem(1).isEmpty() && findFuelSlot() == -1) {
+            if (!this.smeltWarnedNoFuel) {
+                this.smeltWarnedNoFuel = true;
+                chat(owner, GregSpeech.smeltNoFuel());
+            }
+            clearSmeltAndBuildState();
+            this.mode = Mode.FOLLOW;
+            return;
+        }
+
+        this.smeltIdleTicks += 10;
+        if (this.smeltIdleTicks >= 3600) {
+            int done = this.smeltItemsDone;
+            clearSmeltAndBuildState();
+            this.mode = Mode.FOLLOW;
+            chat(owner, done > 0 ? GregSpeech.smeltDone(done) : GregSpeech.smeltNothing());
+        }
+    }
+
+    // --- Мини-строитель по выделенной зоне (BUILD: FLATTEN, FLOOR, WALLS) ---
+
+    public void startBuilding(Player owner, BuildJob job, int param, boolean preferFence) {
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearHuntingState();
+        clearMiningState();
+        clearSmeltAndBuildState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.taskCollectedItems.clear();
+        this.buildJob = job == null ? BuildJob.FLATTEN : job;
+        this.buildPreferFence = preferFence;
+
+        if (hasValidBuildZone()) {
+            int minX = Math.min(this.zonePos1.getX(), this.zonePos2.getX());
+            int maxX = Math.max(this.zonePos1.getX(), this.zonePos2.getX());
+            int minZ = Math.min(this.zonePos1.getZ(), this.zonePos2.getZ());
+            int maxZ = Math.max(this.zonePos1.getZ(), this.zonePos2.getZ());
+            this.buildTargetY = Math.min(this.zonePos1.getY(), this.zonePos2.getY());
+            this.buildMin = new BlockPos(minX, this.buildTargetY, minZ);
+            this.buildMax = new BlockPos(maxX, this.buildTargetY, maxZ);
+        } else {
+            BlockPos center = owner != null ? owner.blockPosition() : this.blockPosition();
+            int r = (this.buildJob == BuildJob.WALLS || param <= 0) ? 4 : Math.max(2, Math.min(12, param));
+            this.buildTargetY = center.getY() - 1;
+            this.buildMin = center.offset(-r, 0, -r);
+            this.buildMax = center.offset(r, 0, r);
+        }
+
+        if (this.buildJob == BuildJob.WALLS) {
+            this.buildWallHeight = (param >= 1 && param <= 6) ? param : (preferFence ? 1 : 3);
+        } else {
+            this.buildWallHeight = 1;
+        }
+
+        int w = this.buildMax.getX() - this.buildMin.getX() + 1;
+        int d = this.buildMax.getZ() - this.buildMin.getZ() + 1;
+        this.mode = Mode.BUILD;
+        this.setTarget(null);
+
+        String msg = switch (this.buildJob) {
+            case FLATTEN -> GregSpeech.buildStartFlatten(w, d);
+            case FLOOR -> GregSpeech.buildStartFloor(w, d);
+            case WALLS -> GregSpeech.buildStartWalls(w, d, this.buildWallHeight);
+            case SPOT_BREAK -> GregSpeech.breakLookedStart(this.spotBreakTargets.size());
+        };
+        chat(owner, msg);
+    }
+
+    public int startBreakingLookedBlock(Player owner, boolean preferOverhead) {
+        if (owner == null) return 0;
+        Level lvl = this.level();
+        int floorY = Math.min(owner.blockPosition().getY() - 1, this.blockPosition().getY() - 1);
+        BlockPos seed = null;
+
+        // 1. Рейкаст от глаз игрока на 28 блоков
+        HitResult hit = owner.pick(28.0, 0.0f, false);
+        if (hit.getType() == HitResult.Type.BLOCK) {
+            BlockPos p = ((BlockHitResult) hit).getBlockPos();
+            BlockState st = lvl.getBlockState(p);
+            if (!st.isAir() && !isProtectedBuildBlock(p, st)) {
+                if (!preferOverhead || p.getY() > floorY + 1) {
+                    seed = p.immutable();
+                }
+            }
+        }
+
+        // 2. Fallback: ищем зависший/оставленный блок сверху рядом с игроком и Грегом
+        if (seed == null) {
+            Vec3 eye = owner.getEyePosition();
+            Vec3 look = owner.getLookAngle().normalize();
+            BlockPos center = owner.blockPosition();
+            boolean hasZone = hasValidBuildZone();
+            int zMinX = hasZone ? Math.min(this.zonePos1.getX(), this.zonePos2.getX()) : 0;
+            int zMaxX = hasZone ? Math.max(this.zonePos1.getX(), this.zonePos2.getX()) : 0;
+            int zMinZ = hasZone ? Math.min(this.zonePos1.getZ(), this.zonePos2.getZ()) : 0;
+            int zMaxZ = hasZone ? Math.max(this.zonePos1.getZ(), this.zonePos2.getZ()) : 0;
+
+            double bestScore = Double.MAX_VALUE;
+            for (int y = floorY + 2; y <= floorY + 12; y++) {
+                for (int dx = -16; dx <= 16; dx++) {
+                    for (int dz = -16; dz <= 16; dz++) {
+                        BlockPos p = new BlockPos(center.getX() + dx, y, center.getZ() + dz);
+                        BlockState st = lvl.getBlockState(p);
+                        if (st.isAir() || isProtectedBuildBlock(p, st) || st.is(BlockTags.LEAVES)) {
+                            continue;
+                        }
+                        if (st.is(BlockTags.LOGS) && isNaturalTree(collectTreeLogs(p, 16))) {
+                            continue;
+                        }
+                        boolean inPastZone = hasZone
+                                && p.getX() >= zMinX && p.getX() <= zMaxX
+                                && p.getZ() >= zMinZ && p.getZ() <= zMaxZ;
+                        boolean floating = lvl.getBlockState(p.below()).isAir();
+                        if (!floating && !inPastZone) {
+                            continue;
+                        }
+                        Vec3 to = Vec3.atCenterOf(p).subtract(eye);
+                        double dist = to.length();
+                        double dot = dist > 0.1 ? look.dot(to.normalize()) : 1.0;
+                        double distGreg = Math.sqrt(this.blockPosition().distSqr(p));
+                        // Чем ближе к лучу взгляда, в прошлой зоне и ближе к Грегу — тем меньше score
+                        double score = (1.15 - Math.max(-1.0, dot)) * 18.0 + distGreg * 0.5 - (inPastZone ? 6.0 : 0.0);
+                        if (score < bestScore) {
+                            bestScore = score;
+                            seed = p.immutable();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (seed == null) {
+            return 0;
+        }
+
+        List<BlockPos> targets = new ArrayList<>();
+        if (seed.getY() > floorY + 1) {
+            // BFS кластер зависших блоков рядом с seed
+            Set<BlockPos> visited = new HashSet<>();
+            Queue<BlockPos> queue = new ArrayDeque<>();
+            queue.add(seed);
+            visited.add(seed);
+            while (!queue.isEmpty() && targets.size() < 24) {
+                BlockPos cur = queue.poll();
+                BlockState st = lvl.getBlockState(cur);
+                if (st.isAir() || isProtectedBuildBlock(cur, st) || st.is(BlockTags.LEAVES)) {
+                    continue;
+                }
+                if (st.is(BlockTags.LOGS) && isNaturalTree(collectTreeLogs(cur, 16))) {
+                    continue;
+                }
+                targets.add(cur);
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue;
+                            BlockPos n = cur.offset(dx, dy, dz);
+                            if (n.getY() <= floorY + 1 || visited.contains(n)) continue;
+                            if (Math.abs(n.getX() - seed.getX()) > 4
+                                    || Math.abs(n.getY() - seed.getY()) > 4
+                                    || Math.abs(n.getZ() - seed.getZ()) > 4) {
+                                continue;
+                            }
+                            visited.add(n);
+                            queue.add(n);
+                        }
+                    }
+                }
+            }
+            targets.sort((a, b) -> Integer.compare(b.getY(), a.getY()));
+        } else {
+            targets.add(seed);
+        }
+
+        if (targets.isEmpty()) {
+            return 0;
+        }
+
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearHuntingState();
+        clearMiningState();
+        clearSmeltAndBuildState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.taskCollectedItems.clear();
+        this.spotBreakTargets.addAll(targets);
+        this.buildTargetY = floorY;
+        this.buildJob = BuildJob.SPOT_BREAK;
+        this.mode = Mode.BUILD;
+        this.setTarget(null);
+        return this.spotBreakTargets.size();
+    }
+
+    public boolean startManualDelivery(Player owner, DeliveryMode target) {
+        // Оставляем Грегу 1 тип безопасной еды (желательно не сырое мясо/рыбу)
+        Item keptFoodItem = null;
+        Item fallbackFood = null;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.has(DataComponents.FOOD) && !isHarmfulFood(st)) {
+                Item item = st.getItem();
+                if (fallbackFood == null) {
+                    fallbackFood = item;
+                }
+                boolean isRawMeatOrFish = item == Items.BEEF || item == Items.PORKCHOP || item == Items.MUTTON
+                        || item == Items.CHICKEN || item == Items.RABBIT || item == Items.COD || item == Items.SALMON;
+                if (!isRawMeatOrFish) {
+                    keptFoodItem = item;
+                    break;
+                }
+            }
+        }
+        if (keptFoodItem == null) {
+            keptFoodItem = fallbackFood;
+        }
+
+        Set<Item> toUnload = new HashSet<>();
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (st.isEmpty()) continue;
+            if (st.isDamageableItem()
+                    || st.is(Items.TORCH)
+                    || st.is(Items.SOUL_TORCH)
+                    || isGregWand(st)) {
+                continue;
+            }
+            if (keptFoodItem != null && st.getItem() == keptFoodItem) {
+                continue;
+            }
+            toUnload.add(st.getItem());
+        }
+        if (toUnload.isEmpty()) {
+            return false;
+        }
+
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearHuntingState();
+        clearMiningState();
+        clearSmeltAndBuildState();
+        this.awaitingDeliveryChoice = false;
+        this.setTarget(null);
+        this.taskCollectedItems.clear();
+        this.taskCollectedItems.addAll(toUnload);
+        startDelivery(owner, target);
+        return true;
+    }
+
+    private boolean isProtectedBuildBlock(BlockPos pos, BlockState st) {
+        if (st.getDestroySpeed(this.level(), pos) < 0.0f) return true;
+        if (this.level().getBlockEntity(pos) != null) return true;
+        if (!this.level().getFluidState(pos).isEmpty()) return true;
+        return st.is(BlockTags.BEDS)
+                || st.is(BlockTags.DOORS)
+                || st.is(BlockTags.TRAPDOORS)
+                || st.is(Blocks.SPAWNER)
+                || st.is(Blocks.OBSIDIAN)
+                || st.is(Blocks.CRYING_OBSIDIAN);
+    }
+
+    private boolean isSafeBuildingItem(ItemStack st, boolean preferFence, boolean allowGravity) {
+        if (st.isEmpty() || isGregWand(st)) return false;
+        if (!(st.getItem() instanceof BlockItem bi)) return false;
+        Block b = bi.getBlock();
+        if (st.has(DataComponents.FOOD) || b == Blocks.TNT || b == Blocks.TORCH || b == Blocks.SOUL_TORCH) {
+            return false;
+        }
+        BlockState def = b.defaultBlockState();
+        if (def.is(BlockTags.BEDS) || def.is(BlockTags.DOORS) || def.is(BlockTags.TRAPDOORS)) {
+            return false;
+        }
+        if (preferFence) {
+            return def.is(BlockTags.FENCES);
+        }
+        if (!allowGravity && (b == Blocks.SAND || b == Blocks.RED_SAND || b == Blocks.GRAVEL)) {
+            return false;
+        }
+        return def.isSolid() && !def.hasBlockEntity();
+    }
+
+    // Возвращает индекс слота: 0..26 рюкзак, -1 левая рука (offhand), -2 нет подходящего блока
+    private int findBuildingBlockSlot(boolean preferFence, boolean allowGravity) {
+        ItemStack off = this.equipment.getItem(5);
+        if (isSafeBuildingItem(off, preferFence, allowGravity)) {
+            return -1;
+        }
+        int fallback = -2;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!isSafeBuildingItem(st, preferFence, allowGravity)) continue;
+            if (preferFence) return i;
+            if (this.buildJob == BuildJob.FLATTEN
+                    && (st.is(Items.DIRT) || st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE))) {
+                return i;
+            }
+            if (fallback == -2) fallback = i;
+        }
+        return fallback;
+    }
+
+    void ensureBestToolForBlock(BlockState st) {
+        ItemStack cur = this.getMainHandItem();
+        float curSpeed = cur.isEmpty() ? 1.0f : cur.getDestroySpeed(st);
+        int bestSlot = -1;
+        float bestSpeed = curSpeed;
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack cand = this.inventory.getItem(i);
+            if (cand.isEmpty() || isGregWand(cand)) continue;
+            if (!(cand.getItem() instanceof PickaxeItem || cand.getItem() instanceof ShovelItem || cand.getItem() instanceof AxeItem)) {
+                continue;
+            }
+            float sp = cand.getDestroySpeed(st);
+            if (sp > bestSpeed + 0.1f) {
+                bestSpeed = sp;
+                bestSlot = i;
+            }
+        }
+        if (bestSlot != -1) {
+            ItemStack prev = this.equipment.getItem(4).copy();
+            ItemStack chosen = this.inventory.getItem(bestSlot).copy();
+            this.inventory.setItem(bestSlot, prev);
+            this.inventory.setChanged();
+            this.equipment.setItem(4, chosen);
+            syncSafeFoodCount();
+            syncGearScore();
+        }
+    }
+
+    private record BuildTask(BlockPos pos, boolean isBreak) {}
+
+    private boolean isBuildTaskStillValid(BuildTask task) {
+        if (task == null || this.buildSkipped.contains(task.pos())) {
+            return false;
+        }
+        Level lvl = this.level();
+        BlockPos pos = task.pos();
+        BlockState st = lvl.getBlockState(pos);
+        if (task.isBreak()) {
+            return !st.isAir() && !isProtectedBuildBlock(pos, st);
+        }
+        if (!lvl.getFluidState(pos).isEmpty()) {
+            return false;
+        }
+        return st.isAir() || st.canBeReplaced() || (this.buildJob == BuildJob.FLOOR && !st.isSolid());
+    }
+
+    private boolean isInsideBuildArea(BlockPos pos) {
+        return this.buildMin != null && this.buildMax != null
+                && pos.getX() >= this.buildMin.getX() && pos.getX() <= this.buildMax.getX()
+                && pos.getZ() >= this.buildMin.getZ() && pos.getZ() <= this.buildMax.getZ();
+    }
+
+    private BlockPos findBuildStandPos(BlockPos targetPos, boolean isBreak) {
+        return findBuildStandPos(targetPos, isBreak, null);
+    }
+
+    private BlockPos findBuildStandPos(BlockPos targetPos, boolean isBreak, BlockPos excludePos) {
+        BlockPos gregPos = this.blockPosition();
+        boolean gregInside = isInsideBuildArea(gregPos);
+        int baseFloorY = Math.min(this.buildTargetY, gregPos.getY() - 1);
+        int minSearchY = Math.max(this.level().getMinBuildHeight(), baseFloorY - 1);
+        int maxSearchY = Math.max(this.buildTargetY + 2, gregPos.getY() + 1);
+
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (int maxRadius = 2; maxRadius <= 3 && best == null; maxRadius++) {
+            double maxHoriz = (maxRadius == 2) ? 2.3 : 3.0;
+            for (int dx = -maxRadius; dx <= maxRadius; dx++) {
+                for (int dz = -maxRadius; dz <= maxRadius; dz++) {
+                    if (dx == 0 && dz == 0 && !isBreak) {
+                        continue;
+                    }
+                    for (int y = minSearchY; y <= maxSearchY; y++) {
+                        BlockPos cand = new BlockPos(targetPos.getX() + dx, y, targetPos.getZ() + dz);
+                        if (excludePos != null && cand.equals(excludePos)) {
+                            continue;
+                        }
+                        if (!isBreak) {
+                            if (cand.equals(targetPos) || cand.above().equals(targetPos)) {
+                                continue;
+                            }
+                            if (targetPos.getY() <= cand.getY() && cand.equals(targetPos.above())) {
+                                continue;
+                            }
+                        } else if (dx == 0 && dz == 0 && targetPos.getY() < cand.getY() + 2) {
+                            continue;
+                        }
+                        if (!isStandableSpot(cand)) {
+                            continue;
+                        }
+                        double dHorizTarget = Math.sqrt(dx * dx + dz * dz);
+                        double dYTarget = Math.abs((targetPos.getY() + 0.5) - (cand.getY() + this.getEyeHeight()));
+                        if (dHorizTarget > maxHoriz) continue;
+                        if (isBreak && dYTarget > 10.5) continue;
+                        if (!isBreak && dYTarget > 6.5) continue;
+
+                        double distFromGreg = Math.sqrt(cand.distSqr(gregPos));
+                        double insideBonus = (gregInside && isInsideBuildArea(cand)) ? -3.0 : 0.0;
+                        double score = distFromGreg + dHorizTarget * 1.2 + dYTarget * 0.25 + insideBonus;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if (best != null) {
+            return best;
+        }
+        return new BlockPos(targetPos.getX(), this.buildTargetY + 1, targetPos.getZ());
+    }
+
+    private BuildTask findNextBuildTask() {
+        Level lvl = this.level();
+        if (this.buildJob == BuildJob.SPOT_BREAK) {
+            for (BlockPos p : this.spotBreakTargets) {
+                if (this.buildSkipped.contains(p)) continue;
+                BlockState st = lvl.getBlockState(p);
+                if (st.isAir() || isProtectedBuildBlock(p, st)) continue;
+                return new BuildTask(p, true);
+            }
+            return null;
+        }
+        if (this.buildMin == null || this.buildMax == null) return null;
+        int minX = this.buildMin.getX();
+        int maxX = this.buildMax.getX();
+        int minZ = this.buildMin.getZ();
+        int maxZ = this.buildMax.getZ();
+        BlockPos origin = this.blockPosition();
+
+        if (this.buildJob == BuildJob.FLATTEN) {
+            // 1. Сначала счищаем блоки выше пола (сверху вниз, до +10)
+            BuildTask bestBreak = null;
+            int bestY = -9999;
+            double bestDistSq = Double.MAX_VALUE;
+            for (int y = this.buildTargetY + 10; y >= this.buildTargetY + 1; y--) {
+                for (int x = minX; x <= maxX; x++) {
+                    for (int z = minZ; z <= maxZ; z++) {
+                        BlockPos p = new BlockPos(x, y, z);
+                        if (this.buildSkipped.contains(p)) continue;
+                        BlockState st = lvl.getBlockState(p);
+                        if (st.isAir() || isProtectedBuildBlock(p, st)) continue;
+                        double d = p.distSqr(origin);
+                        if (y > bestY || (y == bestY && d < bestDistSq)) {
+                            bestY = y;
+                            bestDistSq = d;
+                            bestBreak = new BuildTask(p, true);
+                        }
+                    }
+                }
+                if (bestBreak != null) return bestBreak;
+            }
+            // 2. Потом засыпаем дыры на уровне пола
+            BuildTask bestFill = null;
+            bestDistSq = Double.MAX_VALUE;
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    BlockPos p = new BlockPos(x, this.buildTargetY, z);
+                    if (this.buildSkipped.contains(p)) continue;
+                    BlockState st = lvl.getBlockState(p);
+                    if ((st.isAir() || st.canBeReplaced()) && lvl.getFluidState(p).isEmpty()) {
+                        double d = p.distSqr(origin);
+                        if (d < bestDistSq) {
+                            bestDistSq = d;
+                            bestFill = new BuildTask(p, false);
+                        }
+                    }
+                }
+            }
+            return bestFill;
+        }
+
+        if (this.buildJob == BuildJob.FLOOR) {
+            BuildTask best = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    BlockPos p = new BlockPos(x, this.buildTargetY, z);
+                    if (this.buildSkipped.contains(p)) continue;
+                    BlockState st = lvl.getBlockState(p);
+                    if ((st.isAir() || st.canBeReplaced() || !st.isSolid()) && lvl.getFluidState(p).isEmpty()) {
+                        double d = p.distSqr(origin);
+                        if (d < bestDistSq) {
+                            bestDistSq = d;
+                            best = new BuildTask(p, false);
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+
+        // WALLS: по периметру слой за слоем
+        for (int y = this.buildTargetY + 1; y <= this.buildTargetY + this.buildWallHeight; y++) {
+            BuildTask best = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    if (x != minX && x != maxX && z != minZ && z != maxZ) continue;
+                    BlockPos p = new BlockPos(x, y, z);
+                    if (this.buildSkipped.contains(p)) continue;
+                    BlockState st = lvl.getBlockState(p);
+                    if ((st.isAir() || st.canBeReplaced()) && lvl.getFluidState(p).isEmpty()) {
+                        double d = p.distSqr(origin);
+                        if (d < bestDistSq) {
+                            bestDistSq = d;
+                            best = new BuildTask(p, false);
+                        }
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        return null;
+    }
+
+    private void finishBuilding(Player owner, String message) {
+        if (this.buildBlocksDone > 0) {
+            addTrait(RelationshipTrait.RELIABLE, 1);
+        }
+        clearSmeltAndBuildState();
+        resetNavigationState();
+        chat(owner, message);
+        if (!runQueuedTaskIfAny(owner)) {
+            this.mode = Mode.FOLLOW;
+        }
+    }
+
+    private boolean handleBuildApproachTimeout(BlockPos pos, BuildTask task) {
+        this.buildApproachTicks++;
+        if (this.buildApproachTicks >= 40 && !this.buildStandRetried) {
+            this.buildStandRetried = true;
+            this.activeBuildStandPos = findBuildStandPos(pos, task.isBreak(), this.activeBuildStandPos);
+            resetNavigationState();
+            return false;
+        }
+        if (this.buildApproachTicks >= 80) {
+            this.buildSkipped.add(pos.immutable());
+            this.activeBuildTask = null;
+            this.activeBuildStandPos = null;
+            this.buildApproachTicks = 0;
+            this.buildStandRetried = false;
+            resetNavigationState();
+            return true;
+        }
+        return false;
+    }
+
+    private void tickBuild(Player owner) {
+        // Фиксируем текущую задачу, чтобы не метаться между блоками при движении
+        if (!isBuildTaskStillValid(this.activeBuildTask)) {
+            this.activeBuildTask = findNextBuildTask();
+            this.activeBuildStandPos = null;
+            this.currentBuildBlock = null;
+            this.buildProgress = 0;
+            this.buildApproachTicks = 0;
+            this.buildStandRetried = false;
+            if (this.activeBuildTask == null) {
+                finishBuilding(owner, GregSpeech.buildDone(this.buildBlocksDone));
+                return;
+            }
+            this.activeBuildStandPos = findBuildStandPos(this.activeBuildTask.pos(), this.activeBuildTask.isBreak());
+            resetNavigationState();
+        }
+
+        BuildTask task = this.activeBuildTask;
+        BlockPos pos = task.pos();
+        double dx = (pos.getX() + 0.5) - this.getX();
+        double dz = (pos.getZ() + 0.5) - this.getZ();
+        double dy = Math.abs((pos.getY() + 0.5) - this.getEyeY());
+        boolean inReach = task.isBreak()
+                ? (dx * dx + dz * dz) <= 16.0 && dy <= 10.5
+                : (dx * dx + dz * dz) <= 16.0 && dy <= 6.5;
+
+        if (!inReach) {
+            if (handleBuildApproachTimeout(pos, task)) {
+                return;
+            }
+            if (this.activeBuildStandPos == null || !isStandableSpot(this.activeBuildStandPos)) {
+                this.activeBuildStandPos = findBuildStandPos(pos, task.isBreak());
+            }
+            if (this.distanceToSqr(Vec3.atCenterOf(this.activeBuildStandPos)) <= 2.25) {
+                this.getMoveControl().setWantedPosition(
+                        this.activeBuildStandPos.getX() + 0.5,
+                        this.activeBuildStandPos.getY(),
+                        this.activeBuildStandPos.getZ() + 0.5,
+                        1.25
+                );
+                return;
+            }
+            NavStatus status = navigateTowardTarget(this.activeBuildStandPos, 0, 1.25);
+            if (status == NavStatus.BLOCKED) {
+                this.buildSkipped.add(pos.immutable());
+                this.activeBuildTask = null;
+                this.activeBuildStandPos = null;
+                this.buildApproachTicks = 0;
+                this.buildStandRetried = false;
+                resetNavigationState();
+            }
+            return;
+        }
+
+        if (!task.isBreak()) {
+            // Если хитбокс Грега пересекает место установки блока — отшагиваем на безопасную соседнюю клетку
+            if (this.getBoundingBox().intersects(new AABB(pos))) {
+                if (handleBuildApproachTimeout(pos, task)) {
+                    return;
+                }
+                boolean gregInside = isInsideBuildArea(this.blockPosition());
+                BlockPos bestStep = null;
+                double bestStepScore = Double.MAX_VALUE;
+                for (int sx = -1; sx <= 1; sx++) {
+                    for (int sz = -1; sz <= 1; sz++) {
+                        if (sx == 0 && sz == 0) continue;
+                        BlockPos cand = this.blockPosition().offset(sx, 0, sz);
+                        if (cand.equals(pos) || !isStandableSpot(cand)) continue;
+                        double score = (sx * sx + sz * sz) + ((gregInside && isInsideBuildArea(cand)) ? -2.0 : 0.0);
+                        if (score < bestStepScore) {
+                            bestStepScore = score;
+                            bestStep = cand;
+                        }
+                    }
+                }
+                if (bestStep != null) {
+                    this.getMoveControl().setWantedPosition(bestStep.getX() + 0.5, bestStep.getY(), bestStep.getZ() + 0.5, 1.15);
+                    return;
+                }
+                this.buildSkipped.add(pos.immutable());
+                this.activeBuildTask = null;
+                this.activeBuildStandPos = null;
+                this.buildApproachTicks = 0;
+                this.buildStandRetried = false;
+                return;
+            }
+            int slot = findBuildingBlockSlot(this.buildPreferFence, this.buildJob == BuildJob.FLATTEN);
+            if (slot == -2) {
+                finishBuilding(owner, GregSpeech.buildNoBlocks());
+                return;
+            }
+            ItemStack st = (slot == -1) ? this.equipment.getItem(5) : this.inventory.getItem(slot);
+            if (!(st.getItem() instanceof BlockItem bi)) {
+                this.buildSkipped.add(pos.immutable());
+                this.activeBuildTask = null;
+                this.activeBuildStandPos = null;
+                this.buildApproachTicks = 0;
+                this.buildStandRetried = false;
+                return;
+            }
+            BlockState placeState = bi.getBlock().defaultBlockState();
+            this.getNavigation().stop();
+            this.getLookControl().setLookAt(Vec3.atCenterOf(pos));
+            this.level().setBlock(pos, placeState, 3);
+            st.shrink(1);
+            if (slot == -1) {
+                this.equipment.setChanged();
+                syncEquipmentToEntity();
+                syncGearScore();
+            } else {
+                this.inventory.setChanged();
+            }
+            this.playSound(placeState.getSoundType().getPlaceSound(), 0.7f, 1.0f);
+            this.swing(InteractionHand.OFF_HAND);
+            this.buildBlocksDone++;
+            this.activeBuildTask = null;
+            this.activeBuildStandPos = null;
+            this.buildApproachTicks = 0;
+            this.buildStandRetried = false;
+            return;
+        }
+
+        // Ломаем лишний блок при выравнивании / точечном сносе
+        this.buildApproachTicks = 0;
+        this.buildStandRetried = false;
+        if (!(this.level() instanceof ServerLevel sl)) return;
+        BlockState st = sl.getBlockState(pos);
+        if (st.isAir() || isProtectedBuildBlock(pos, st)) {
+            this.currentBuildBlock = null;
+            this.buildProgress = 0;
+            this.activeBuildTask = null;
+            this.activeBuildStandPos = null;
+            return;
+        }
+        ensureBestToolForBlock(st);
+        if (this.currentBuildBlock == null || !this.currentBuildBlock.equals(pos)) {
+            if (this.currentBuildBlock != null) {
+                sl.destroyBlockProgress(this.getId(), this.currentBuildBlock, -1);
+            }
+            this.currentBuildBlock = pos.immutable();
+            this.buildProgress = 0;
+            float hardness = Math.max(0.2f, st.getDestroySpeed(sl, pos));
+            float speed = Math.max(1.0f, this.getMainHandItem().getDestroySpeed(st));
+            this.buildDuration = Math.max(4, Math.min(45, Math.round((hardness * 24.0f) / speed)));
+        }
+
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(Vec3.atCenterOf(pos));
+        if (this.buildProgress % 5 == 0) {
+            this.swing(InteractionHand.MAIN_HAND);
+            this.playSound(st.getSoundType().getHitSound(), 0.6f, 1.0f);
+        }
+        this.buildProgress++;
+        int stage = Math.min(9, (int) ((this.buildProgress / (float) Math.max(1, this.buildDuration)) * 10.0f));
+        sl.destroyBlockProgress(this.getId(), pos, stage);
+
+        if (this.buildProgress >= this.buildDuration) {
+            sl.destroyBlockProgress(this.getId(), pos, -1);
+            List<ItemStack> drops = Block.getDrops(st, sl, pos, sl.getBlockEntity(pos), this, this.getMainHandItem());
+            sl.destroyBlock(pos, false, this);
+            boolean full = false;
+            for (ItemStack d : drops) {
+                if (d.isEmpty()) continue;
+                this.taskCollectedItems.add(d.getItem());
+                ItemStack rem = this.inventory.addItem(d);
+                if (!rem.isEmpty()) {
+                    this.spawnAtLocation(rem);
+                    full = true;
+                }
+            }
+            syncSafeFoodCount();
+            damageMainHandTool(1, owner);
+            this.currentBuildBlock = null;
+            this.buildProgress = 0;
+            this.buildBlocksDone++;
+            this.activeBuildTask = null;
+            this.activeBuildStandPos = null;
+            if (full) {
+                finishBuilding(owner, GregSpeech.buildInvFull());
+            }
+        }
+    }
+
+    public enum TorchPlaceResult {
+        PLACED,
+        NO_TORCHES,
+        NO_SPACE
+    }
+
+    public TorchPlaceResult placeTorchNow(Player owner, boolean forceIgnoreLight) {
         int invSlot = -1;
         boolean useOffhand = false;
         boolean isSoul = false;
@@ -5289,44 +6725,49 @@ public class GregEntity extends PathfinderMob {
         }
 
         if (invSlot == -1 && !useOffhand) {
-            if (tryCraftTorches(owner)) {
-                this.torchPlaceCooldown = 10;
-                return;
-            }
-            if ((!level.canSeeSky(feetPos) || this.mode == Mode.MINE_ORE) && this.torchEmptyWarnCooldown <= 0) {
-                chat(owner, GregSpeech.torchesEmpty());
-                this.torchEmptyWarnCooldown = 2000;
-            }
-            return;
-        }
-
-        // Анти-спам: рядом в радиусе 6 блоков уже есть источник света (факел/фонарь)
-        for (int dx = -6; dx <= 6; dx++) {
-            for (int dz = -6; dz <= 6; dz++) {
-                for (int dy = -2; dy <= 2; dy++) {
-                    Block b = level.getBlockState(feetPos.offset(dx, dy, dz)).getBlock();
-                    if (b == Blocks.TORCH || b == Blocks.WALL_TORCH
-                            || b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH
-                            || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN) {
-                        return;
+            if (tryCraftTorches(owner, forceIgnoreLight, !forceIgnoreLight)) {
+                for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+                    ItemStack st = this.inventory.getItem(i);
+                    if (!st.isEmpty() && (st.is(Items.TORCH) || st.is(Items.SOUL_TORCH))) {
+                        invSlot = i;
+                        isSoul = st.is(Items.SOUL_TORCH);
+                        break;
                     }
                 }
             }
+            if (invSlot == -1 && !useOffhand) {
+                return TorchPlaceResult.NO_TORCHES;
+            }
         }
 
-        if (!level.getFluidState(feetPos).isEmpty()) {
-            return;
-        }
-        BlockState currentState = level.getBlockState(feetPos);
-        if (!currentState.isAir() && !currentState.canBeReplaced()) {
-            return;
-        }
+        Level level = this.level();
+        BlockPos feetPos = this.blockPosition();
         BlockState torchState = (isSoul ? Blocks.SOUL_TORCH : Blocks.TORCH).defaultBlockState();
-        if (!torchState.canSurvive(level, feetPos)) {
-            return;
+
+        BlockPos placePos = null;
+        if (canPlaceAutoTorchAt(level, feetPos, torchState, forceIgnoreLight)) {
+            placePos = feetPos;
+        } else if (canPlaceAutoTorchAt(level, feetPos.below(), torchState, forceIgnoreLight)) {
+            placePos = feetPos.below();
+        } else {
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                BlockPos cand = feetPos.relative(dir);
+                if (canPlaceAutoTorchAt(level, cand, torchState, forceIgnoreLight)) {
+                    placePos = cand;
+                    break;
+                }
+                BlockPos candBelow = cand.below();
+                if (canPlaceAutoTorchAt(level, candBelow, torchState, forceIgnoreLight)) {
+                    placePos = candBelow;
+                    break;
+                }
+            }
+        }
+        if (placePos == null) {
+            return TorchPlaceResult.NO_SPACE;
         }
 
-        level.setBlock(feetPos, torchState, 3);
+        level.setBlock(placePos, torchState, 3);
         if (invSlot != -1) {
             this.inventory.getItem(invSlot).shrink(1);
             this.inventory.setChanged();
@@ -5334,15 +6775,82 @@ public class GregEntity extends PathfinderMob {
             this.equipment.getItem(5).shrink(1);
             this.equipment.setChanged();
             syncEquipmentToEntity();
+            syncGearScore();
         }
         this.playSound(SoundEvents.WOOD_PLACE, 0.7f, 1.0f);
         this.swing(InteractionHand.OFF_HAND);
-        this.torchPlaceCooldown = 60;
+        this.torchPlaceCooldown = 20;
+        return TorchPlaceResult.PLACED;
+    }
 
-        if (this.torchCommentCooldown <= 0 && this.random.nextFloat() < 0.12f) {
-            chat(owner, GregSpeech.torchPlaced());
-            this.torchCommentCooldown = 1800;
+    private void tickAutoTorches(Player owner, boolean inCombat) {
+        if (!this.autoTorchesEnabled || inCombat || isOnStrike() || this.mode == Mode.STAY) {
+            return;
         }
+        if (this.tickCount % 4 != 0 || this.torchPlaceCooldown > 0) {
+            return;
+        }
+        BlockPos feetPos = this.blockPosition();
+        BlockPos belowPos = feetPos.below();
+        Level level = this.level();
+        // Авто-факелы только под крышей/в пещере (не на улице ночью и не на базе дома, если не копаем руду)
+        if (level.canSeeSky(feetPos) || (this.mode != Mode.MINE_ORE && isAtHome())) {
+            return;
+        }
+        // Ориентируемся на реальный уровень света (включая ступеньку под ногами, если Грег в прыжке)
+        boolean feetDark = level.getBrightness(LightLayer.BLOCK, feetPos) <= 7
+                && level.getMaxLocalRawBrightness(feetPos) <= 7;
+        boolean belowDark = level.getBrightness(LightLayer.BLOCK, belowPos) <= 7
+                && level.getMaxLocalRawBrightness(belowPos) <= 7;
+        if (!feetDark && !belowDark) {
+            return;
+        }
+
+        TorchPlaceResult res = placeTorchNow(owner, false);
+        if (res == TorchPlaceResult.PLACED) {
+            if (this.torchCommentCooldown <= 0 && this.random.nextFloat() < 0.12f) {
+                chat(owner, GregSpeech.torchPlaced());
+                this.torchCommentCooldown = 1800;
+            }
+        } else if (res == TorchPlaceResult.NO_TORCHES) {
+            if ((!level.canSeeSky(feetPos) || this.mode == Mode.MINE_ORE) && this.torchEmptyWarnCooldown <= 0) {
+                chat(owner, GregSpeech.torchesEmpty());
+                this.torchEmptyWarnCooldown = 1200;
+            }
+        }
+    }
+
+    private boolean canPlaceAutoTorchAt(Level level, BlockPos pos, BlockState torchState, boolean forceIgnoreLight) {
+        if (!level.getFluidState(pos).isEmpty()) {
+            return false;
+        }
+        BlockState currentState = level.getBlockState(pos);
+        if (!currentState.isAir() && !currentState.canBeReplaced()) {
+            return false;
+        }
+        if (!torchState.canSurvive(level, pos)) {
+            return false;
+        }
+        if (!forceIgnoreLight) {
+            if (level.getBrightness(LightLayer.BLOCK, pos) > 7
+                    || level.getMaxLocalRawBrightness(pos) > 7) {
+                return false;
+            }
+            // Минимальный анти-спам 2×2×1, чтобы не воткнуть два факела подряд до обновления света
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        Block b = level.getBlockState(pos.offset(dx, dy, dz)).getBlock();
+                        if (b == Blocks.TORCH || b == Blocks.WALL_TORCH
+                                || b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH
+                                || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private void finishTaskWithDelivery(Player owner, String message) {
@@ -5402,8 +6910,8 @@ public class GregEntity extends PathfinderMob {
                 return true;
             }
             case CHOP_WOOD -> {
-                boolean hasTool = !this.getMainHandItem().isEmpty();
                 startChoppingWood(next.amount());
+                boolean hasTool = !this.getMainHandItem().isEmpty();
                 chat(owner, GregSpeech.chopStart(next.amount(), hasTool, tier));
                 return true;
             }
@@ -5421,6 +6929,16 @@ public class GregEntity extends PathfinderMob {
                 chat(owner, GregSpeech.huntStart(next.amount(), tier));
                 return true;
             }
+            case SMELT -> {
+                startSmelting(owner);
+                return true;
+            }
+            case BUILD_AREA -> {
+                BuildJob job = BuildJob.fromName(next.textA());
+                boolean fence = "FENCE".equalsIgnoreCase(next.textB());
+                startBuilding(owner, job, next.amount(), fence);
+                return true;
+            }
             case MINE_ORE -> {
                 OreFilter filter = OreFilter.fromName(next.textA());
                 MineStyle style = MineStyle.fromName(next.textB());
@@ -5436,6 +6954,16 @@ public class GregEntity extends PathfinderMob {
                 } else {
                     chat(owner, GregSpeech.mineNoPickaxe());
                     this.mode = Mode.FOLLOW;
+                }
+                return true;
+            }
+            case PLACE_TORCH -> {
+                setAutoTorchesEnabled(true);
+                TorchPlaceResult res = placeTorchNow(owner, true);
+                switch (res) {
+                    case PLACED -> chat(owner, GregSpeech.torchPlaced());
+                    case NO_TORCHES -> chat(owner, GregSpeech.torchesEmpty());
+                    case NO_SPACE -> chat(owner, GregSpeech.torchCannotPlace());
                 }
                 return true;
             }
@@ -5492,7 +7020,8 @@ public class GregEntity extends PathfinderMob {
         return stack.has(DataComponents.FOOD)
                 || stack.isDamageableItem()
                 || stack.is(Items.TORCH)
-                || stack.is(Items.SOUL_TORCH);
+                || stack.is(Items.SOUL_TORCH)
+                || isGregWand(stack);
     }
 
     private Container getContainerAt(BlockPos pos) {
@@ -5759,6 +7288,7 @@ public class GregEntity extends PathfinderMob {
                 tag.putString("HomeDim", this.homeDimension.toString());
             }
         }
+        saveFurnaceAndZone(tag);
         tag.putInt("StatTrees", this.treesChoppedTotal);
         tag.putInt("StatMobs", this.mobsKilledTotal);
         tag.putInt("StatFish", this.fishCaughtTotal);
@@ -5804,7 +7334,8 @@ public class GregEntity extends PathfinderMob {
             try {
                 Mode loaded = Mode.valueOf(tag.getString("GregMode"));
                 this.mode = (loaded == Mode.CHOP_WOOD || loaded == Mode.DELIVERING || loaded == Mode.FISH
-                        || loaded == Mode.HUNT_FOOD || loaded == Mode.MINE_ORE || loaded == Mode.GO_HOME
+                        || loaded == Mode.HUNT_FOOD || loaded == Mode.MINE_ORE || loaded == Mode.SMELT
+                        || loaded == Mode.BUILD || loaded == Mode.GO_HOME
                         || loaded == Mode.GO_CONTEXT_POS || loaded == Mode.PICKUP_ITEM)
                         ? Mode.FOLLOW
                         : loaded;
@@ -5831,6 +7362,7 @@ public class GregEntity extends PathfinderMob {
                     ? ResourceLocation.tryParse(tag.getString("HomeDim"))
                     : null;
         }
+        loadFurnaceAndZone(tag);
         this.treesChoppedTotal = tag.getInt("StatTrees");
         this.mobsKilledTotal = tag.getInt("StatMobs");
         this.fishCaughtTotal = tag.getInt("StatFish");
@@ -5868,6 +7400,7 @@ public class GregEntity extends PathfinderMob {
                 this.syncingEquipment = false;
             }
             syncEquipmentToEntity();
+            syncGearScore();
         }
     }
 

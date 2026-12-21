@@ -338,6 +338,30 @@ public class GregDialogueEngine {
         return " " + GregSpeech.shoutReaction();
     }
 
+    public static String describeModeRu(GregEntity.Mode mode) {
+        if (mode == null) return "бездельничает";
+        return switch (mode) {
+            case FOLLOW -> "идёт за игроком";
+            case STAY -> "стоит и ждёт";
+            case GUARD -> "охраняет игрока";
+            case GO_HOME -> "идёт домой";
+            case CHOP_WOOD -> "рубит дерево";
+            case FISH -> "рыбачит";
+            case HUNT_FOOD -> "охотится за едой";
+            case MINE_ORE -> "копает шахту/руду";
+            case SMELT -> "переплавляет руду в печке";
+            case BUILD -> "строит/выравнивает зону";
+            case DELIVERING -> "несёт добычу";
+            case GO_CONTEXT_POS -> "идёт к указанному месту";
+            case PICKUP_ITEM -> "подбирает предмет";
+        };
+    }
+
+    private static boolean isAiChatAction(GregCommandParser.Action action) {
+        return action == GregCommandParser.Action.UNKNOWN
+                || action == GregCommandParser.Action.CHAT_QUESTION;
+    }
+
     public static void handleCommandChat(
             GregEntity greg,
             ServerPlayer player,
@@ -376,6 +400,7 @@ public class GregDialogueEngine {
         }
 
         String shoutSuffix = checkShoutingSuffix(greg, rawText);
+        boolean useAi = isAiChatAction(cmd.action());
         String reply;
 
         switch (cmd.action()) {
@@ -428,6 +453,16 @@ public class GregDialogueEngine {
                     }
                     case "hunt" -> {
                         if (greg.getMode() == GregEntity.Mode.HUNT_FOOD) {
+                            greg.setMode(GregEntity.Mode.FOLLOW);
+                        }
+                    }
+                    case "smelt" -> {
+                        if (greg.getMode() == GregEntity.Mode.SMELT) {
+                            greg.setMode(GregEntity.Mode.FOLLOW);
+                        }
+                    }
+                    case "build" -> {
+                        if (greg.getMode() == GregEntity.Mode.BUILD) {
                             greg.setMode(GregEntity.Mode.FOLLOW);
                         }
                     }
@@ -552,8 +587,8 @@ public class GregDialogueEngine {
                 }
             }
             case CHAT_SORRY -> {
-                handleApology(greg, player);
-                return;
+                boolean wasOnStrike = handleApologyState(greg);
+                reply = wasOnStrike ? GregSpeech.strikeForgivenApology() : GregSpeech.chatSorry();
             }
             case CHAT_GREETING -> reply = GregSpeech.chatGreeting(tier);
             case CHAT_HOW_ARE_YOU -> {
@@ -588,7 +623,11 @@ public class GregDialogueEngine {
             default -> reply = buildFreeBanter(greg, player, tier);
         }
 
-        greg.chatToOwner(player, repeatPrefix + reply + shoutSuffix);
+        String fullFallback = repeatPrefix + reply + shoutSuffix;
+        if (useAi && GregAiService.tryReplyAsync(greg, player, rawText, fullFallback, null)) {
+            return;
+        }
+        greg.chatToOwner(player, fullFallback);
     }
 
     private static void handleWhatToDo(GregEntity greg, ServerPlayer player) {
@@ -597,7 +636,7 @@ public class GregDialogueEngine {
         boolean lowHp = greg.getHealth() <= greg.getMaxHealth() * 0.5f || player.getHealth() <= 8.0f;
         boolean stormy = greg.level().isThundering();
 
-        if ((isNight || stormy || lowHp) && greg.hasHomeInCurrentDimension()) {
+        if ((isNight || stormy || lowHp) && greg.hasHomeInCurrentDimension() && !greg.isAtHome()) {
             greg.setPendingTopic(PendingTopic.OFFER_GO_HOME);
             greg.chatToOwner(player, GregSpeech.proactiveOfferHome());
             return;
@@ -622,7 +661,7 @@ public class GregDialogueEngine {
         greg.chatToOwner(player, GregSpeech.proactiveOfferWood());
     }
 
-    private static void handleApology(GregEntity greg, Player player) {
+    private static boolean handleApologyState(GregEntity greg) {
         boolean wasOnStrike = greg.isOnStrike();
         greg.adjustMood(18);
         greg.addTrait(GregEntity.RelationshipTrait.GENEROUS, 1);
@@ -632,6 +671,13 @@ public class GregDialogueEngine {
         greg.setPendingTopic(PendingTopic.NONE);
         if (wasOnStrike) {
             greg.recordEvent(EventType.STRIKE_RESOLVED, "apology");
+        }
+        return wasOnStrike;
+    }
+
+    private static void handleApology(GregEntity greg, Player player) {
+        boolean wasOnStrike = handleApologyState(greg);
+        if (wasOnStrike) {
             greg.chatToOwner(player, GregSpeech.strikeForgivenApology());
         } else {
             greg.chatToOwner(player, GregSpeech.chatSorry());
@@ -743,8 +789,8 @@ public class GregDialogueEngine {
                 if (fu == GregCommandParser.FollowUp.YES) {
                     greg.setPendingTopic(PendingTopic.NONE);
                     if (checkStrikeBlock(greg, player)) return true;
-                    boolean hasTool = !greg.getMainHandItem().isEmpty();
                     greg.startChoppingWood(16);
+                    boolean hasTool = !greg.getMainHandItem().isEmpty();
                     greg.chatToOwner(player, GregSpeech.chopStart(16, hasTool, tier));
                     return true;
                 }
@@ -967,10 +1013,16 @@ public class GregDialogueEngine {
             return GregSpeech.memoryAside(mem);
         }
         if (greg.level().isThundering()) {
-            return "на дворе гроза пиздец какая.";
+            if (!greg.isUnderRoof()) {
+                return "на дворе гроза пиздец какая.";
+            }
+            return greg.isIndoors() ? "за окном гроза ебашит, хорошо хоть под крышей." : null;
         }
         if (greg.level().isRaining()) {
-            return "дождь льёт, всё мокрое к херам.";
+            if (!greg.isUnderRoof()) {
+                return "дождь льёт, всё мокрое к херам.";
+            }
+            return greg.isIndoors() ? "за окном дождь льёт, а мы под крышей." : null;
         }
         if (greg.hasHomeInCurrentDimension()) {
             int dist = greg.getDistanceToHomeBlocks();
@@ -1152,7 +1204,7 @@ public class GregDialogueEngine {
             return GregSpeech.memoryPlaceOtherDim(label);
         }
         int dist = (int) Math.round(Math.sqrt(greg.blockPosition().distSqr(pos)));
-        if (dist > 80) {
+        if (dist > 180) {
             return formatMemoryPlace(greg, label, pos, dim, currentDim);
         }
         greg.startGoContextPos(pos);
@@ -1314,7 +1366,7 @@ public class GregDialogueEngine {
         long dayTime = greg.level().getDayTime() % 24000L;
         boolean isNight = dayTime >= 13000L && dayTime <= 23000L;
 
-        if ((isNight || greg.level().isThundering()) && greg.hasHomeInCurrentDimension() && greg.getDistanceToHomeBlocks() > 16) {
+        if ((isNight || greg.level().isThundering()) && greg.hasHomeInCurrentDimension() && !greg.isAtHome()) {
             greg.setPendingTopic(PendingTopic.OFFER_GO_HOME);
             greg.openChatSession(400);
             greg.chatToOwner(owner, GregSpeech.proactiveOfferHome());
@@ -1364,15 +1416,20 @@ public class GregDialogueEngine {
             }
         }
 
-        if (!owner.getAbilities().flying && owner.onGround()) {
+        boolean ownerIndoorsAtHome = greg.hasHomeInCurrentDimension()
+                && ownerPos.distSqr(greg.getHomePos()) <= 256.0
+                && !level.canSeeSky(ownerPos);
+
+        if (!ownerIndoorsAtHome && !owner.getAbilities().flying && owner.onGround()) {
             int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             for (int[] d : dirs) {
                 BlockPos edge = ownerPos.offset(d[0], 0, d[1]);
-                if (!level.getBlockState(edge).isSolid()) {
+                if (level.getBlockState(edge).getCollisionShape(level, edge).isEmpty()) {
                     boolean deepDrop = true;
-                    for (int drop = 1; drop <= 5; drop++) {
-                        if (level.getBlockState(edge.below(drop)).isSolid()
-                                || level.getFluidState(edge.below(drop)).is(FluidTags.WATER)) {
+                    for (int drop = 1; drop <= 8; drop++) {
+                        BlockPos below = edge.below(drop);
+                        if (!level.getBlockState(below).getCollisionShape(level, below).isEmpty()
+                                || level.getFluidState(below).is(FluidTags.WATER)) {
                             deepDrop = false;
                             break;
                         }

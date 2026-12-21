@@ -1,6 +1,7 @@
 package com.danil.gregmod;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.gui.screens.MenuScreens;
 import net.minecraft.client.model.HumanoidModel;
@@ -18,6 +19,16 @@ public class GregModClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         MenuScreens.register(GregMod.GREG_MENU, GregScreen::new);
+
+        ClientPlayNetworking.registerGlobalReceiver(GregWandPayloads.WandStateS2C.TYPE, (payload, context) ->
+                context.client().execute(() -> {
+                    if (context.client().screen instanceof GregWandScreen wandScreen) {
+                        wandScreen.updateState(payload);
+                    } else {
+                        context.client().setScreen(new GregWandScreen(payload));
+                    }
+                })
+        );
 
         EntityRendererRegistry.register(GregMod.GREG, context ->
                 new HumanoidMobRenderer<GregEntity, HumanoidModel<GregEntity>>(

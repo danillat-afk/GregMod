@@ -21,7 +21,45 @@ dependencies {
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 }
 
+def embeddedSecretsDir = layout.buildDirectory.dir("generated/gregmod-secrets")
+def secretsFileProvider = providers.fileContents(layout.projectDirectory.file("secrets.properties")).asText
+def envGeminiKeyProvider = providers.environmentVariable("GEMINI_API_KEY")
+
+def resolvedGeminiKeyProvider = secretsFileProvider.map { text ->
+	def props = new Properties()
+	props.load(new StringReader(text))
+	return (props.getProperty("GEMINI_API_KEY") ?: "").trim()
+}.orElse("").zip(envGeminiKeyProvider.orElse("")) { fromFile, fromEnv ->
+	return fromFile ? fromFile : fromEnv.trim()
+}
+
+def resolvedKeyFingerprintProvider = resolvedGeminiKeyProvider.map { key ->
+	def digest = java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes("UTF-8"))
+	return digest.collect { String.format("%02x", it) }.join("")
+}
+
+tasks.register("generateEmbeddedSecrets") {
+	def outDir = embeddedSecretsDir
+	def keyProvider = resolvedGeminiKeyProvider
+	inputs.property("keyFingerprint", resolvedKeyFingerprintProvider)
+	outputs.dir(outDir)
+
+	doLast {
+		def dir = outDir.get().asFile
+		dir.mkdirs()
+		def props = new Properties()
+		props.setProperty("gemini_api_key", keyProvider.get())
+		def outFile = new File(dir, "gregmod_ai.properties")
+		outFile.withOutputStream { stream ->
+			props.store(stream, "Embedded GregMod AI settings generated at build time")
+		}
+	}
+}
+
 processResources {
+	dependsOn tasks.named("generateEmbeddedSecrets")
+	from(embeddedSecretsDir)
+
 	def version = project.version
 	inputs.property "version", version
 
