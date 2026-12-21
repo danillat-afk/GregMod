@@ -328,6 +328,20 @@ public class GregMod implements ModInitializer {
                                         return 1;
                                     }))
                     )
+                    .then(Commands.literal("farm")
+                            .executes(ctx -> {
+                                executeAction(ctx.getSource().getPlayerOrException(),
+                                        new GregCommandParser.ParsedCommand(GregCommandParser.Action.FARM, 0, "ANY", null), true, "");
+                                return 1;
+                            })
+                            .then(Commands.argument("amount", IntegerArgumentType.integer(1, 512))
+                                    .executes(ctx -> {
+                                        int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                        executeAction(ctx.getSource().getPlayerOrException(),
+                                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.FARM, amount, "ANY", null), true, "");
+                                        return 1;
+                                    }))
+                    )
                     .then(Commands.literal("mine")
                             .executes(ctx -> {
                                 executeAction(ctx.getSource().getPlayerOrException(),
@@ -614,6 +628,7 @@ public class GregMod implements ModInitializer {
                 && (cmd.action() == GregCommandParser.Action.CHOP_WOOD
                 || cmd.action() == GregCommandParser.Action.FISH
                 || cmd.action() == GregCommandParser.Action.HUNT_FOOD
+                || cmd.action() == GregCommandParser.Action.FARM
                 || cmd.action() == GregCommandParser.Action.MINE_ORE
                 || cmd.action() == GregCommandParser.Action.SMELT
                 || cmd.action() == GregCommandParser.Action.BUILD_AREA
@@ -738,6 +753,12 @@ public class GregMod implements ModInitializer {
                 greg.startHuntingFood(cmd.amount());
                 String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
                 emitReply(player, GregSpeech.huntStart(cmd.amount(), tier) + risk + queueSuffix + shoutSuffix, capture);
+            }
+            case FARM -> {
+                greg.openChatSession(400);
+                GregEntity.CropFilter filter = GregEntity.CropFilter.fromName(cmd.textA());
+                greg.startFarming(cmd.amount(), filter);
+                emitReply(player, GregSpeech.farmStart(cmd.amount(), filter.labelRu(), tier) + queueSuffix + shoutSuffix, capture);
             }
             case MINE_ORE -> {
                 greg.openChatSession(400);
@@ -903,7 +924,8 @@ public class GregMod implements ModInitializer {
             int amount,
             String woodType,
             String oreType,
-            String mineStyle
+            String mineStyle,
+            String cropType
     ) {
         GregMod mod = instance;
         if (mod == null || player == null) {
@@ -955,6 +977,12 @@ public class GregMod implements ModInitializer {
             case "HUNT_FOOD" -> new GregCommandParser.ParsedCommand(
                     GregCommandParser.Action.HUNT_FOOD,
                     clampInt(amount > 0 ? amount : 10, 1, 512)
+            );
+            case "FARM" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.FARM,
+                    amount > 0 ? clampInt(amount, 1, 512) : 0,
+                    normalizeVoiceCrop(cropType),
+                    null
             );
             case "MINE_ORE" -> new GregCommandParser.ParsedCommand(
                     GregCommandParser.Action.MINE_ORE,
@@ -1048,6 +1076,15 @@ public class GregMod implements ModInitializer {
         };
     }
 
+    private static String normalizeVoiceCrop(String crop) {
+        if (crop == null || crop.isBlank()) return "ANY";
+        String c = crop.trim().toUpperCase(Locale.ROOT);
+        return switch (c) {
+            case "ANY", "WHEAT", "CARROT", "POTATO", "BEETROOT", "NETHER_WART" -> c;
+            default -> GregCommandParser.extractCropFilter(crop);
+        };
+    }
+
     private boolean tryBindLookedChest(ServerPlayer player, GregEntity greg) {
         HitResult hit = player.pick(5.0, 0.0f, false);
         if (hit.getType() != HitResult.Type.BLOCK) {
@@ -1106,6 +1143,7 @@ public class GregMod implements ModInitializer {
             case MINE_ORE -> "Шахта";
             case SMELT -> "Печь";
             case BUILD -> "Стройка";
+            case FARM -> "Ферма";
             case DELIVERING -> "Доставка";
             case GO_CONTEXT_POS -> "К метке";
             case PICKUP_ITEM -> "Сбор";
@@ -1181,6 +1219,7 @@ public class GregMod implements ModInitializer {
             case "FISH" -> executeAction(player, new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, 8), true, "");
             case "MINE" -> executeAction(player, new GregCommandParser.ParsedCommand(GregCommandParser.Action.MINE_ORE, 16, "ANY", "AUTO"), true, "");
             case "HUNT" -> executeAction(player, new GregCommandParser.ParsedCommand(GregCommandParser.Action.HUNT_FOOD, 10), true, "");
+            case "FARM" -> executeAction(player, new GregCommandParser.ParsedCommand(GregCommandParser.Action.FARM, 0, "ANY", null), true, "");
             case "SMELT" -> executeAction(player, new GregCommandParser.ParsedCommand(GregCommandParser.Action.SMELT, 0), true, "");
             case "TOGGLE_TORCHES" -> {
                 boolean next = !greg.isAutoTorchesEnabled();

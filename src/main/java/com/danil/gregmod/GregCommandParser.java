@@ -18,6 +18,7 @@ public class GregCommandParser {
         FISH,
         HUNT_FOOD,
         MINE_ORE,
+        FARM,
         GIVE_WAND,
         SMELT,
         BUILD_AREA,
@@ -97,7 +98,7 @@ public class GregCommandParser {
         public boolean isActionCommand() {
             return switch (action) {
                 case TELEPORT, FOLLOW, STAY, GUARD, SET_HOME, GO_HOME,
-                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
+                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, FARM, GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
                      TORCHES_ON, TORCHES_OFF, PLACE_TORCH,
                      DELIVERY_CHEST, DELIVERY_OWNER, DELIVERY_KEEP, DELIVERY_ASK,
                      PRONOUN_GO_THERE, PRONOUN_ATTACK, PRONOUN_PICKUP -> true;
@@ -386,7 +387,13 @@ public class GregCommandParser {
             return huntCmd;
         }
 
-        // 10c. Шахтёр v2 (MINE_ORE) — ПОСЛЕ CHOP_WOOD / FISH / HUNT_FOOD, ДО FOLLOW / GUARD
+        // 10b2. Фермер (FARM) — ПОСЛЕ SMELT/BUILD_AREA/HUNT_FOOD, но ДО MINE_ORE («вскопай грядки» != MINE_ORE)
+        ParsedCommand farmCmd = parseFarm(text);
+        if (farmCmd != null) {
+            return farmCmd;
+        }
+
+        // 10c. Шахтёр v2 (MINE_ORE) — ПОСЛЕ CHOP_WOOD / FISH / HUNT_FOOD / FARM, ДО FOLLOW / GUARD
         ParsedCommand mineCmd = parseMineOre(text);
         if (mineCmd != null) {
             return mineCmd;
@@ -559,6 +566,12 @@ public class GregCommandParser {
             return new ParsedCommand(Action.CHAT_NEGATION, 0, "build", null);
         }
         if (containsAny(text,
+                "не ферм", "хватит ферм", "не сажай", "хватит сажать", "перестань сажать",
+                "не сей", "хватит сеять", "не паши", "не собирай урожай", "хватит урожа",
+                "заканчивай с ферм")) {
+            return new ParsedCommand(Action.CHAT_NEGATION, 0, "farm", null);
+        }
+        if (containsAny(text,
                 "не копай", "хватит копать", "перестань копать", "не добывай", "хватит руды",
                 "не рой", "хватит рыть", "перестань рыть", "не бури",
                 "вылезай из шахт", "заканчивай с шахт", "хватит шахт")) {
@@ -603,6 +616,35 @@ public class GregCommandParser {
             return new ParsedCommand(Action.BREAK_LOOKED, 0, overhead ? "OVERHEAD" : "LOOK", null);
         }
         return null;
+    }
+
+    public static String extractCropFilter(String rawText) {
+        String text = normalize(rawText);
+        if (containsAny(text, "нарост")) return "NETHER_WART";
+        if (containsAny(text, "пшениц", "зерн")) return "WHEAT";
+        if (containsAny(text, "морков")) return "CARROT";
+        if (containsAny(text, "картош", "картоф")) return "POTATO";
+        if (containsAny(text, "свекл", "бурак")) return "BEETROOT";
+        return "ANY";
+    }
+
+    private static ParsedCommand parseFarm(String text) {
+        boolean direct = containsAny(text,
+                "ферм", "огород", "грядк", "урожа", "засей", "посей", "пересад",
+                "вспаш", "вскопай гряд", "вскопай огород", "удобр", "костной мук",
+                "посади пшениц", "посади морков", "посади картош", "посади свекл", "посади семен",
+                "собери пшениц", "собери морков", "собери картош", "собери свекл",
+                "собери тростник", "собери тыкв", "собери арбуз", "собери нарост");
+        String crop = extractCropFilter(text);
+        boolean verbWithCrop = (!"ANY".equals(crop) || containsAny(text, "тростник", "тыкв", "арбуз", "семен"))
+                && containsAny(text, "посади", "собери", "сними", "убери", "высади");
+        boolean fieldAction = text.matches(".*(?<![а-яa-z0-9_])пол(?:е|ем|я)(?![а-яa-z0-9_]).*")
+                && containsAny(text, "засей", "посей", "собери", "убери", "вспаш", "обработ");
+        if (!direct && !verbWithCrop && !fieldAction) {
+            return null;
+        }
+        int amount = extractAmount(text, 0);
+        return new ParsedCommand(Action.FARM, amount, crop, null);
     }
 
     private static ParsedCommand parseBuildArea(String text) {

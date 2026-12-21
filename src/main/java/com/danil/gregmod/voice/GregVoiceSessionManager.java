@@ -355,6 +355,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                             String woodType = readJsonString(args, "wood_type", null);
                             String oreType = readJsonString(args, "ore_type", null);
                             String mineStyle = readJsonString(args, "mine_style", null);
+                            String cropType = readJsonString(args, "crop_type", null);
 
                             srv.execute(() -> {
                                 ServerPlayer p = srv.getPlayerList().getPlayer(s.playerId);
@@ -367,10 +368,10 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                                     return;
                                 }
                                 GregMod.VoiceCommandResult res = GregMod.executeVoiceToolAction(
-                                        p, action, amount, woodType, oreType, mineStyle
+                                        p, action, amount, woodType, oreType, mineStyle, cropType
                                 );
-                                LOGGER.info("Voice toolCall {} (action={}, amount={}, wood={}, ore={}, style={}) -> ok={} {}",
-                                        call.id(), action, amount, woodType, oreType, mineStyle, res.ok(), res.resultText());
+                                LOGGER.info("Voice toolCall {} (action={}, amount={}, wood={}, ore={}, style={}, crop={}) -> ok={} {}",
+                                        call.id(), action, amount, woodType, oreType, mineStyle, cropType, res.ok(), res.resultText());
                                 c.sendToolResponse(call.id(), call.name(), res.ok(), res.resultText());
                             });
                         }

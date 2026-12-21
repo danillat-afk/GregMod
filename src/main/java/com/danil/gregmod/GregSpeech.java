@@ -2699,6 +2699,77 @@ public class GregSpeech {
             "Хорош так хорош — сам от этой пыли устал!"
     };
 
+    private static final String[] NEGATION_FARM = {
+            "Ок, завязываю с огородом. Пусть сорняки сами разбираются.",
+            "Понял, больше не сажаю и не пашу. Спина хоть отдохнёт.",
+            "Ладно, мотыгу в сторону. Фермер на перекуре.",
+            "Хорош так хорош — урожай никуда не убежит."
+    };
+
+    private static final String[] FARM_START_NEUTRAL = {
+            "Ладно, погнал в огород — цель: {amount} ({crop}).",
+            "Принял, разгребу грядки на {amount} шт. ({crop}).",
+            "Фермер Грег на смену! Соберу {amount} ({crop})."
+    };
+
+    private static final String[] FARM_START_ANGRY = {
+            "Блять, ещё и огород на меня повесил... Ладно, {amount} ({crop}), отъебись только.",
+            "Кайф, теперь я ещё и колхозник. Иду за {amount} ({crop})."
+    };
+
+    private static final String[] FARM_START_BRO = {
+            "Сделаем по красоте, бро! Заготавливаю {amount} ({crop}).",
+            "Погнали на плантацию, братан — сниму {amount} ({crop})."
+    };
+
+    private static final String[] FARM_START_ALL_NEUTRAL = {
+            "Ладно, пройдусь по всему огороду ({crop}).",
+            "Принял, обработаю грядки подчистую ({crop}).",
+            "Фермер Грег выходит на смену ({crop})."
+    };
+
+    private static final String[] FARM_START_ALL_ANGRY = {
+            "Охуеть, теперь я у тебя батрак на огороде... Ладно, разберу ({crop}).",
+            "Снова ковыряться в земле. Ладно, займусь грядками ({crop})."
+    };
+
+    private static final String[] FARM_START_ALL_BRO = {
+            "Оке, бро, наведу порядок на всей ферме ({crop})!",
+            "Погнали, братан — соберу, засажу и удобрю всё, что найду ({crop})."
+    };
+
+    private static final String[] FARM_DONE = {
+            "Урожай собран: {amount} шт. Всё аккуратно пересадил, можешь гордиться.",
+            "Готово, фермерская смена закрыта ({amount} шт.). Земля довольна.",
+            "Снял {amount} шт. с грядок и прибрал за собой. Лучший колхозник на сервере!",
+            "Вот тебе {amount} шт. урожая. Спина, конечно, отваливается."
+    };
+
+    private static final String[] FARM_TENDED_ONLY = {
+            "Собирать пока нечего, зато всё подсадил, вспахал и удобрил, что смог.",
+            "Зрелого урожая не нашёл, но по огороду поработал — скоро попрёт!",
+            "Грядки привёл в порядок. Подожди немного, и будет жатва."
+    };
+
+    private static final String[] FARM_NOTHING = {
+            "На ферме делать нехуй: ни зрелого урожая, ни пустых грядок с семенами.",
+            "Пусто, бро. Проверь, есть ли рядом грядки, семена или мотыга.",
+            "Постоял, посмотрел на землю — задач ноль. Приходи позже."
+    };
+
+    private static final String[] FARM_INV_FULL = {
+            "Рюкзак забит урожаем под завязку! Успел собрать {amount} шт.",
+            "Всё, больше не влезет ({amount} шт.). Разгрузи меня, пока картоха не посыпалась!",
+            "Карманы ломятся от урожая ({amount} шт.). Пора сдавать!"
+    };
+
+    private static final String[] FARM_BONEMEAL = {
+            "Сыпем костной муки — расти, зараза!",
+            "Немного химии для огорода. Ща попрёт.",
+            "Удобрил грядку, теперь ждём магию.",
+            "Расти большой и не болей, ёпта!"
+    };
+
     // =========================================================================
     // МЕТОДЫ ВЫДАЧИ ФРАЗ
     // =========================================================================
@@ -2907,6 +2978,7 @@ public class GregSpeech {
             case "hunt" -> pick("negHunt", NEGATION_HUNT);
             case "smelt" -> pick("negSmelt", NEGATION_SMELT);
             case "build" -> pick("negBuild", NEGATION_BUILD);
+            case "farm" -> pick("negFarm", NEGATION_FARM);
             case "follow" -> pick("negFollow", NEGATION_FOLLOW);
             case "guard" -> pick("negGuard", NEGATION_GUARD);
             default -> pick("negGeneric", NEGATION_GENERIC);
@@ -3004,10 +3076,11 @@ public class GregSpeech {
         };
     }
 
-    public static String statsReport(int trees, int mobs, int fish, int ores, int food, int ownerHits, int gregDeaths, int ownerDeaths, int ownerCheats, int mood) {
+    public static String statsReport(int trees, int mobs, int fish, int ores, int food, int crops, int ownerHits, int gregDeaths, int ownerDeaths, int ownerCheats, int mood) {
         String base = "Статистика: деревьев " + trees
                 + " | руды " + ores
                 + (food > 0 ? " | еды добыл " + food : "")
+                + (crops > 0 ? " | урожай " + crops : "")
                 + " | мобов завалил " + mobs
                 + " | рыбы поймал " + fish
                 + " | ты меня задел " + ownerHits + " раз"
@@ -3352,11 +3425,45 @@ public class GregSpeech {
     public static String mineAtmoNight() { return pick("mAtNight", MINE_ATMO_NIGHT); }
     public static String proactiveOfferMine() { return pick("offMine", PROACTIVE_OFFER_MINE); }
 
+    public static String farmStart(int amount, String cropLabelRu, GregDialogueEngine.MoodTier tier) {
+        String crop = (cropLabelRu == null || cropLabelRu.isBlank()) ? "урожай" : cropLabelRu;
+        if (amount <= 0) {
+            String[] pool = switch (tier) {
+                case ANGRY -> FARM_START_ALL_ANGRY;
+                case BRO -> FARM_START_ALL_BRO;
+                default -> FARM_START_ALL_NEUTRAL;
+            };
+            return pick("farmStartAll_" + tier.name(), pool).replace("{crop}", crop);
+        }
+        String[] pool = switch (tier) {
+            case ANGRY -> FARM_START_ANGRY;
+            case BRO -> FARM_START_BRO;
+            default -> FARM_START_NEUTRAL;
+        };
+        return pick("farmStart_" + tier.name(), pool)
+                .replace("{amount}", String.valueOf(amount))
+                .replace("{crop}", crop);
+    }
+
+    public static String farmDone(int harvested) {
+        return pick("farmDone", FARM_DONE).replace("{amount}", String.valueOf(harvested));
+    }
+
+    public static String farmTendedOnly() { return pick("farmTended", FARM_TENDED_ONLY); }
+    public static String farmNothingToDo() { return pick("farmNothing", FARM_NOTHING); }
+
+    public static String farmInvFull(int harvested) {
+        return pick("farmFull", FARM_INV_FULL).replace("{amount}", String.valueOf(harvested));
+    }
+
+    public static String farmBonemeal() { return pick("farmBone", FARM_BONEMEAL); }
+
     public static String help() {
         return "Пиши в чат прямо без слова «грег»! "
                 + "База: стой, иди, тп, охраняй, статус, статистика, где мы, это дом, домой. "
                 + "Доставка: складывай сюда, приноси мне, оставь у себя, спрашивай. "
                 + "Работы: добудь дерева [N], порыбачь [N], добудь еды / на охоту [N], "
+                + "ферма («займись фермой», «собери урожай», «посади пшеницу»), "
                 + "шахта («погнали в шахту», «пробей туннель», «спускайся вниз», «к алмазам»), "
                 + "переплавь / пожарь (печь). "
                 + "Свет: ставь факелы / не ставь факелы, поставь факел (прямо сейчас). "

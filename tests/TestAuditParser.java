@@ -115,6 +115,29 @@ public class TestAuditParser {
         expect("переплавь руду", GregCommandParser.Action.SMELT);
         expect("помощь", GregCommandParser.Action.HELP);
 
+        // 6. Farmer (FARM) parsing and non-conflict checks
+        GregCommandParser.ParsedCommand fAll = GregCommandParser.parse("займись фермой");
+        check("farm all", fAll.action() == GregCommandParser.Action.FARM && fAll.amount() == 0 && "ANY".equals(fAll.textA()), "got " + fAll);
+        GregCommandParser.ParsedCommand fWheat = GregCommandParser.parse("собери 20 пшеницы");
+        check("farm 20 wheat", fWheat.action() == GregCommandParser.Action.FARM && fWheat.amount() == 20 && "WHEAT".equals(fWheat.textA()), "got " + fWheat);
+        GregCommandParser.ParsedCommand fCarrot = GregCommandParser.parse("посади морковку");
+        check("farm carrot", fCarrot.action() == GregCommandParser.Action.FARM && fCarrot.amount() == 0 && "CARROT".equals(fCarrot.textA()), "got " + fCarrot);
+        GregCommandParser.ParsedCommand fPotato = GregCommandParser.parse("собери картошку");
+        check("farm potato", fPotato.action() == GregCommandParser.Action.FARM && "POTATO".equals(fPotato.textA()), "got " + fPotato);
+        GregCommandParser.ParsedCommand fBeet = GregCommandParser.parse("собери свеклу");
+        check("farm beetroot", fBeet.action() == GregCommandParser.Action.FARM && "BEETROOT".equals(fBeet.textA()), "got " + fBeet);
+        GregCommandParser.ParsedCommand fWart = GregCommandParser.parse("собери нарост");
+        check("farm nether wart", fWart.action() == GregCommandParser.Action.FARM && "NETHER_WART".equals(fWart.textA()), "got " + fWart);
+        expect("вскопай грядки", GregCommandParser.Action.FARM);
+        expect("удобри огород костной мукой", GregCommandParser.Action.FARM);
+        expect("засей поле", GregCommandParser.Action.FARM);
+        expect("пожарь картошку", GregCommandParser.Action.SMELT);
+        expect("собери ягоды", GregCommandParser.Action.HUNT_FOOD);
+        GregCommandParser.ParsedCommand negFarm1 = GregCommandParser.parse("не сажай");
+        check("negate farm 1", negFarm1.action() == GregCommandParser.Action.CHAT_NEGATION && "farm".equals(negFarm1.textA()), "got " + negFarm1);
+        GregCommandParser.ParsedCommand negFarm2 = GregCommandParser.parse("хватит фермы");
+        check("negate farm 2", negFarm2.action() == GregCommandParser.Action.CHAT_NEGATION && "farm".equals(negFarm2.textA()), "got " + negFarm2);
+
         System.out.println("TestAuditParser: " + passed + " passed, " + failed + " failed.");
         if (failed > 0) {
             System.exit(1);

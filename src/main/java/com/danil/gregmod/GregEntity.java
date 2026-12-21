@@ -57,6 +57,7 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.FishingRodItem;
+import net.minecraft.world.item.HoeItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -74,10 +75,13 @@ import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.AttachedStemBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.NetherWartBlock;
 import net.minecraft.world.level.block.SweetBerryBushBlock;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity;
@@ -121,6 +125,7 @@ public class GregEntity extends PathfinderMob {
         MINE_ORE,
         SMELT,
         BUILD,
+        FARM,
         DELIVERING,
         GO_CONTEXT_POS,
         PICKUP_ITEM
@@ -237,6 +242,43 @@ public class GregEntity extends PathfinderMob {
             }
         }
     }
+
+    public enum CropFilter {
+        ANY("урожай"),
+        WHEAT("пшеница"),
+        CARROT("морковь"),
+        POTATO("картофель"),
+        BEETROOT("свёкла"),
+        NETHER_WART("адский нарост");
+
+        private final String labelRu;
+
+        CropFilter(String labelRu) {
+            this.labelRu = labelRu;
+        }
+
+        public String labelRu() {
+            return this.labelRu;
+        }
+
+        public static CropFilter fromName(String raw) {
+            if (raw == null || raw.isBlank()) return ANY;
+            try {
+                return CropFilter.valueOf(raw.toUpperCase(java.util.Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                return ANY;
+            }
+        }
+    }
+
+    private enum FarmOp {
+        HARVEST,
+        PLANT,
+        TILL,
+        BONEMEAL
+    }
+
+    private record FarmTask(BlockPos pos, FarmOp op) {}
 
     public enum MineStyle {
         AUTO,
@@ -588,6 +630,25 @@ public class GregEntity extends PathfinderMob {
     private int buildApproachTicks = 0;
     private boolean buildStandRetried = false;
 
+    // =========================================================================
+    // ФЕРМЕР (FARM)
+    // =========================================================================
+    private CropFilter currentCropFilter = CropFilter.ANY;
+    private int farmTargetAmount = 0;
+    private int cropsHarvested = 0;
+    private int cropsHarvestedTotal = 0;
+    private int farmActionsDone = 0;
+    private int farmBonemealUsed = 0;
+    private int farmBonemealCooldown = 0;
+    private int farmBonemealChatCooldown = 0;
+    private BlockPos farmOrigin = null;
+    private boolean farmTriedOwnerArea = false;
+    private FarmTask activeFarmTask = null;
+    private BlockPos activeFarmStandPos = null;
+    private int farmApproachTicks = 0;
+    private boolean farmStandRetried = false;
+    private final Set<BlockPos> farmSkipped = new HashSet<>();
+
     private record FishingSpot(BlockPos standPos, BlockPos waterPos) {}
 
     private record OreTarget(BlockPos orePos, BlockPos standPos) {}
@@ -919,6 +980,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.contextMoveTarget = pos.immutable();
         this.lastTaskLabel = "шёл к «" + getLastContextLabel() + "»";
@@ -931,6 +993,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.pickupTargetUuid = item.getUUID();
         this.lastTaskLabel = "подбирал лут";
@@ -1061,6 +1124,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -1153,6 +1217,11 @@ public class GregEntity extends PathfinderMob {
                 chat(owner, GregSpeech.huntStart(cmd.amount(), tier));
             }
             case SMELT -> startSmelting(owner);
+            case FARM -> {
+                CropFilter filter = CropFilter.fromName(cmd.textA());
+                startFarming(cmd.amount(), filter);
+                chat(owner, GregSpeech.farmStart(cmd.amount(), filter.labelRu(), tier));
+            }
             case BUILD_AREA -> {
                 BuildJob job = BuildJob.fromName(cmd.textA());
                 boolean fence = "FENCE".equalsIgnoreCase(cmd.textB());
@@ -1278,6 +1347,7 @@ public class GregEntity extends PathfinderMob {
                 this.fishCaughtTotal,
                 this.oresMinedTotal,
                 this.foodHuntedTotal,
+                this.cropsHarvestedTotal,
                 this.ownerHitsCount,
                 this.gregDeathsCount,
                 this.ownerDeathsSeen,
@@ -1430,6 +1500,7 @@ public class GregEntity extends PathfinderMob {
         data.putInt("StatFish", this.fishCaughtTotal);
         data.putInt("StatFood", this.foodHuntedTotal);
         data.putInt("StatOres", this.oresMinedTotal);
+        data.putInt("StatCrops", this.cropsHarvestedTotal);
         data.putBoolean("GregAutoTorches", this.autoTorchesEnabled);
         data.putInt("StatOwnerHits", this.ownerHitsCount);
         data.putInt("StatGregDeaths", this.gregDeathsCount);
@@ -1487,6 +1558,7 @@ public class GregEntity extends PathfinderMob {
         this.fishCaughtTotal = data.getInt("StatFish");
         this.foodHuntedTotal = data.getInt("StatFood");
         this.oresMinedTotal = data.getInt("StatOres");
+        this.cropsHarvestedTotal = data.getInt("StatCrops");
         this.autoTorchesEnabled = !data.contains("GregAutoTorches") || data.getBoolean("GregAutoTorches");
         this.ownerHitsCount = data.getInt("StatOwnerHits");
         this.gregDeathsCount = data.getInt("StatGregDeaths");
@@ -1537,6 +1609,7 @@ public class GregEntity extends PathfinderMob {
             else if (this.mode == Mode.MINE_ORE) this.lastTaskLabel = "копал руду";
             else if (this.mode == Mode.SMELT) this.lastTaskLabel = "плавил в печке";
             else if (this.mode == Mode.BUILD) this.lastTaskLabel = "строил";
+            else if (this.mode == Mode.FARM) this.lastTaskLabel = "работал на ферме";
             else if (this.mode == Mode.GUARD) this.lastTaskLabel = "охранял";
             else if (this.mode == Mode.GO_HOME) this.lastTaskLabel = "шёл домой";
             else if (this.mode == Mode.DELIVERING) this.lastTaskLabel = "таскал лут";
@@ -1565,6 +1638,9 @@ public class GregEntity extends PathfinderMob {
         }
         if (mode != Mode.SMELT && mode != Mode.BUILD) {
             clearSmeltAndBuildState();
+        }
+        if (mode != Mode.FARM) {
+            clearFarmState();
         }
         if (mode != Mode.GO_CONTEXT_POS) {
             this.contextMoveTarget = null;
@@ -1637,6 +1713,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.setTarget(null);
@@ -1665,6 +1742,7 @@ public class GregEntity extends PathfinderMob {
             case MINE_ORE -> (this.tunnelActive ? "копаю шахту (" : "копаю ") + this.currentOreFilter.labelRu() + " (" + this.oresCollected + "/" + this.oreTargetAmount + ")";
             case SMELT -> "плавлю в печке (" + this.smeltItemsDone + " шт.)";
             case BUILD -> "строю (" + this.buildBlocksDone + " бл.)";
+            case FARM -> "фермерствую (" + this.cropsHarvested + (this.farmTargetAmount > 0 ? "/" + this.farmTargetAmount : " шт.") + ")";
             case DELIVERING -> "тащу лут";
             case GO_CONTEXT_POS -> "иду к метке";
             case PICKUP_ITEM -> "подбираю лут";
@@ -1819,6 +1897,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -1845,6 +1924,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -2823,7 +2903,7 @@ public class GregEntity extends PathfinderMob {
 
         // Give auto-eating a chance after heavy damage. Never pause escape or combat.
         boolean working = switch (this.mode) {
-            case CHOP_WOOD, FISH, MINE_ORE, BUILD, SMELT -> true;
+            case CHOP_WOOD, FISH, MINE_ORE, BUILD, SMELT, FARM -> true;
             default -> false;
         };
         long nowTick = this.level().getGameTime();
@@ -2866,6 +2946,15 @@ public class GregEntity extends PathfinderMob {
         if (this.mode == Mode.BUILD) {
             if (!inCombat) {
                 tickBuild(owner);
+            } else {
+                clearBreakProgress();
+            }
+            return;
+        }
+
+        if (this.mode == Mode.FARM) {
+            if (!inCombat) {
+                tickFarm(owner);
             } else {
                 clearBreakProgress();
             }
@@ -4100,6 +4189,7 @@ public class GregEntity extends PathfinderMob {
         clearMiningState();
         clearHuntingState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.failedTargetsInRow = 0;
@@ -5839,6 +5929,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.taskCollectedItems.clear();
@@ -6051,6 +6142,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.taskCollectedItems.clear();
@@ -6208,6 +6300,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         resetNavigationState();
         this.awaitingDeliveryChoice = false;
         this.taskCollectedItems.clear();
@@ -6249,6 +6342,7 @@ public class GregEntity extends PathfinderMob {
             if (st.isDamageableItem()
                     || st.is(Items.TORCH)
                     || st.is(Items.SOUL_TORCH)
+                    || st.is(Items.BONE_MEAL)
                     || isGregWand(st)) {
                 continue;
             }
@@ -6266,6 +6360,7 @@ public class GregEntity extends PathfinderMob {
         clearHuntingState();
         clearMiningState();
         clearSmeltAndBuildState();
+        clearFarmState();
         this.awaitingDeliveryChoice = false;
         this.setTarget(null);
         this.taskCollectedItems.clear();
@@ -6765,6 +6860,654 @@ public class GregEntity extends PathfinderMob {
         }
     }
 
+    public boolean hasHoe() {
+        if (this.getMainHandItem().getItem() instanceof HoeItem) {
+            return true;
+        }
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.getItem() instanceof HoeItem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean ensureHoeEquipped() {
+        if (this.getMainHandItem().getItem() instanceof HoeItem) {
+            return true;
+        }
+        int bestSlot = -1;
+        float bestSpeed = -1.0f;
+        BlockState hay = Blocks.HAY_BLOCK.defaultBlockState();
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack candidate = this.inventory.getItem(i);
+            if (!candidate.isEmpty() && candidate.getItem() instanceof HoeItem) {
+                float speed = candidate.getDestroySpeed(hay);
+                if (speed > bestSpeed) {
+                    bestSpeed = speed;
+                    bestSlot = i;
+                }
+            }
+        }
+        if (bestSlot == -1) {
+            return false;
+        }
+        ItemStack prevMain = this.equipment.getItem(4).copy();
+        ItemStack hoeCopy = this.inventory.getItem(bestSlot).copy();
+        this.inventory.setItem(bestSlot, prevMain);
+        this.inventory.setChanged();
+        this.equipment.setItem(4, hoeCopy);
+        syncSafeFoodCount();
+        syncGearScore();
+        return true;
+    }
+
+    private void clearFarmState() {
+        this.currentCropFilter = CropFilter.ANY;
+        this.farmTargetAmount = 0;
+        this.cropsHarvested = 0;
+        this.farmActionsDone = 0;
+        this.farmBonemealUsed = 0;
+        this.farmBonemealCooldown = 0;
+        this.farmBonemealChatCooldown = 0;
+        this.farmOrigin = null;
+        this.farmTriedOwnerArea = false;
+        this.activeFarmTask = null;
+        this.activeFarmStandPos = null;
+        this.farmApproachTicks = 0;
+        this.farmStandRetried = false;
+        this.farmSkipped.clear();
+    }
+
+    public void startFarming(int amount, CropFilter filter) {
+        CropFilter resolved = filter == null ? CropFilter.ANY : filter;
+        int normalizedAmount = Math.max(0, amount);
+        this.routine = new GregCommandParser.ParsedCommand(
+                GregCommandParser.Action.FARM, normalizedAmount, resolved.name(), null);
+        clearCurrentChopTarget();
+        clearFishingState();
+        clearHuntingState();
+        clearMiningState();
+        clearSmeltAndBuildState();
+        clearFarmState();
+        resetNavigationState();
+        this.awaitingDeliveryChoice = false;
+        this.failedTargetsInRow = 0;
+        this.currentCropFilter = resolved;
+        this.farmTargetAmount = normalizedAmount;
+        this.farmOrigin = this.blockPosition().immutable();
+        this.taskCollectedItems.clear();
+        this.mode = Mode.FARM;
+        this.setTarget(null);
+    }
+
+    private void finishFarming(Player owner, String message) {
+        int harvested = this.cropsHarvested;
+        int actions = this.farmActionsDone;
+        clearFarmState();
+        resetNavigationState();
+        if (harvested > 0) {
+            addTrait(RelationshipTrait.RELIABLE, 1);
+            finishTaskWithDelivery(owner, message);
+        } else if (actions > 0) {
+            chat(owner, GregSpeech.farmTendedOnly());
+            if (!runQueuedTaskIfAny(owner)) {
+                this.mode = Mode.FOLLOW;
+            }
+        } else {
+            chat(owner, GregSpeech.farmNothingToDo());
+            this.mode = Mode.FOLLOW;
+        }
+    }
+
+    private void tickFarm(Player owner) {
+        if (!(this.level() instanceof ServerLevel sl)) return;
+        if (this.farmBonemealCooldown > 0) {
+            this.farmBonemealCooldown--;
+        }
+        if (this.farmBonemealChatCooldown > 0) {
+            this.farmBonemealChatCooldown--;
+        }
+        if (this.farmTargetAmount > 0 && this.cropsHarvested >= this.farmTargetAmount) {
+            finishFarming(owner, GregSpeech.farmDone(this.cropsHarvested));
+            return;
+        }
+
+        if (!isFarmTaskStillValid(sl, this.activeFarmTask)) {
+            this.activeFarmTask = findNextFarmTask(sl, owner);
+            this.activeFarmStandPos = null;
+            this.farmApproachTicks = 0;
+            this.farmStandRetried = false;
+            if (this.activeFarmTask == null) {
+                finishFarming(owner, GregSpeech.farmDone(this.cropsHarvested));
+                return;
+            }
+            this.activeFarmStandPos = findFarmStandPos(sl, this.activeFarmTask.pos(), null);
+            resetNavigationState();
+        }
+
+        FarmTask task = this.activeFarmTask;
+        BlockPos pos = task.pos();
+        double eyeDistSq = this.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos));
+        double dy = Math.abs((pos.getY() + 0.5) - this.getEyeY());
+        boolean inReach = eyeDistSq <= 16.0 && dy <= 2.5;
+
+        if (!inReach) {
+            this.farmApproachTicks++;
+            if (this.farmApproachTicks >= 40 && !this.farmStandRetried) {
+                this.farmStandRetried = true;
+                this.activeFarmStandPos = findFarmStandPos(sl, pos, this.activeFarmStandPos);
+                resetNavigationState();
+                return;
+            }
+            if (this.farmApproachTicks >= 80) {
+                this.farmSkipped.add(pos.immutable());
+                this.activeFarmTask = null;
+                this.activeFarmStandPos = null;
+                this.farmApproachTicks = 0;
+                this.farmStandRetried = false;
+                resetNavigationState();
+                return;
+            }
+            if (this.activeFarmStandPos == null || !isStandableSpot(this.activeFarmStandPos)) {
+                this.activeFarmStandPos = findFarmStandPos(sl, pos, null);
+            }
+            NavStatus status = navigateTowardTarget(this.activeFarmStandPos, 1, 1.15);
+            if (status == NavStatus.BLOCKED) {
+                this.farmSkipped.add(pos.immutable());
+                this.activeFarmTask = null;
+                this.activeFarmStandPos = null;
+                this.farmApproachTicks = 0;
+                this.farmStandRetried = false;
+                resetNavigationState();
+            }
+            return;
+        }
+
+        this.getNavigation().stop();
+        this.getLookControl().setLookAt(Vec3.atCenterOf(pos));
+        this.farmApproachTicks = 0;
+        this.farmStandRetried = false;
+
+        switch (task.op()) {
+            case HARVEST -> executeFarmHarvest(sl, pos);
+            case PLANT -> executeFarmPlant(sl, pos);
+            case TILL -> executeFarmTill(sl, pos, owner);
+            case BONEMEAL -> {
+                if (this.farmBonemealCooldown > 0) {
+                    return;
+                }
+                executeFarmBonemeal(sl, pos, owner);
+            }
+        }
+    }
+
+    private void executeFarmHarvest(ServerLevel sl, BlockPos pos) {
+        BlockState state = sl.getBlockState(pos);
+        Block block = state.getBlock();
+        boolean isCrop = block instanceof CropBlock;
+        boolean isWart = block == Blocks.NETHER_WART;
+        List<ItemStack> drops = Block.getDrops(state, sl, pos, sl.getBlockEntity(pos), this, this.getMainHandItem());
+
+        if (!sl.destroyBlock(pos, false, this)) {
+            this.farmSkipped.add(pos.immutable());
+            this.activeFarmTask = null;
+            this.activeFarmStandPos = null;
+            return;
+        }
+        this.swing(InteractionHand.MAIN_HAND);
+
+        boolean inventoryFull = false;
+        for (ItemStack d : drops) {
+            if (d.isEmpty()) continue;
+            Item item = d.getItem();
+            // Оставляем семена и костную муку для дальнейших посадок
+            if (!d.is(Items.WHEAT_SEEDS) && !d.is(Items.BEETROOT_SEEDS) && !d.is(Items.BONE_MEAL)) {
+                this.taskCollectedItems.add(item);
+            }
+            ItemStack rem = this.inventory.addItem(d);
+            if (!rem.isEmpty()) {
+                this.spawnAtLocation(rem);
+                inventoryFull = true;
+            }
+        }
+        this.inventory.setChanged();
+
+        // Мгновенная пересадка
+        if (isCrop && sl.getBlockState(pos.below()).is(Blocks.FARMLAND) && sl.getBlockState(pos).isAir()) {
+            Item seedItem = getSeedForCrop(block);
+            if (seedItem != null && consumeItemFromInventory(seedItem)) {
+                sl.setBlock(pos, block.defaultBlockState(), 3);
+                this.playSound(SoundEvents.CROP_PLANTED, 0.7f, 1.0f);
+                this.swing(InteractionHand.OFF_HAND);
+            }
+        } else if (isWart && sl.getBlockState(pos.below()).is(Blocks.SOUL_SAND) && sl.getBlockState(pos).isAir()) {
+            if (consumeItemFromInventory(Items.NETHER_WART)) {
+                sl.setBlock(pos, Blocks.NETHER_WART.defaultBlockState(), 3);
+                this.playSound(SoundEvents.CROP_PLANTED, 0.7f, 1.0f);
+                this.swing(InteractionHand.OFF_HAND);
+            }
+        }
+
+        syncSafeFoodCount();
+        this.cropsHarvested++;
+        this.cropsHarvestedTotal++;
+        this.farmActionsDone++;
+        this.activeFarmTask = null;
+        this.activeFarmStandPos = null;
+
+        if (inventoryFull) {
+            Player owner = getOwner();
+            finishFarming(owner, GregSpeech.farmInvFull(this.cropsHarvested));
+        }
+    }
+
+    private void executeFarmPlant(ServerLevel sl, BlockPos pos) {
+        BlockState soil = sl.getBlockState(pos.below());
+        if (!sl.getBlockState(pos).isAir()) {
+            this.activeFarmTask = null;
+            this.activeFarmStandPos = null;
+            return;
+        }
+        BlockState toPlace = null;
+        Item seedUsed = null;
+        if (soil.is(Blocks.SOUL_SAND)) {
+            if (matchesCropFilter(CropFilter.NETHER_WART) && hasItemInInventory(Items.NETHER_WART)) {
+                toPlace = Blocks.NETHER_WART.defaultBlockState();
+                seedUsed = Items.NETHER_WART;
+            }
+        } else if (soil.is(Blocks.FARMLAND)) {
+            seedUsed = findPlantableFarmlandSeed();
+            if (seedUsed != null) {
+                toPlace = getCropStateForSeed(seedUsed);
+            }
+        }
+        if (toPlace != null && seedUsed != null && consumeItemFromInventory(seedUsed)) {
+            sl.setBlock(pos, toPlace, 3);
+            this.playSound(SoundEvents.CROP_PLANTED, 0.7f, 1.0f);
+            this.swing(InteractionHand.OFF_HAND);
+            this.farmActionsDone++;
+            syncSafeFoodCount();
+        } else {
+            this.farmSkipped.add(pos.immutable());
+        }
+        this.activeFarmTask = null;
+        this.activeFarmStandPos = null;
+    }
+
+    private void executeFarmTill(ServerLevel sl, BlockPos pos, Player owner) {
+        BlockState st = sl.getBlockState(pos);
+        if (!isTillableBlock(st) || !sl.getBlockState(pos.above()).isAir() || !ensureHoeEquipped()) {
+            this.farmSkipped.add(pos.immutable());
+            this.activeFarmTask = null;
+            this.activeFarmStandPos = null;
+            return;
+        }
+        sl.setBlock(pos, Blocks.FARMLAND.defaultBlockState(), 3);
+        this.playSound(SoundEvents.HOE_TILL, 0.8f, 1.0f);
+        this.swing(InteractionHand.MAIN_HAND);
+        damageMainHandTool(1, owner);
+        this.farmActionsDone++;
+        this.activeFarmTask = null;
+        this.activeFarmStandPos = null;
+    }
+
+    private void executeFarmBonemeal(ServerLevel sl, BlockPos pos, Player owner) {
+        BlockState st = sl.getBlockState(pos);
+        if (!(st.getBlock() instanceof CropBlock crop)
+                || !crop.isValidBonemealTarget(sl, pos, st)
+                || this.farmBonemealUsed >= 64
+                || !consumeBoneMeal()) {
+            this.activeFarmTask = null;
+            this.activeFarmStandPos = null;
+            return;
+        }
+        crop.performBonemeal(sl, this.random, pos, st);
+        sl.sendParticles(ParticleTypes.HAPPY_VILLAGER,
+                pos.getX() + 0.5, pos.getY() + 0.4, pos.getZ() + 0.5,
+                6, 0.3, 0.2, 0.3, 0.02);
+        this.playSound(SoundEvents.BONE_MEAL_USE, 0.8f, 1.0f);
+        this.swing(InteractionHand.OFF_HAND);
+        this.farmBonemealUsed++;
+        this.farmActionsDone++;
+        this.farmBonemealCooldown = 6;
+        if (this.farmBonemealChatCooldown <= 0 && this.random.nextInt(4) == 0) {
+            this.farmBonemealChatCooldown = 600;
+            chat(owner, GregSpeech.farmBonemeal());
+        }
+        this.activeFarmTask = null;
+        this.activeFarmStandPos = null;
+    }
+
+    private boolean isFarmTaskStillValid(ServerLevel sl, FarmTask task) {
+        if (task == null) return false;
+        BlockPos pos = task.pos();
+        if (this.farmSkipped.contains(pos) || !sl.hasChunkAt(pos)) return false;
+        return switch (task.op()) {
+            case HARVEST -> isHarvestableCrop(sl, pos, sl.getBlockState(pos));
+            case PLANT -> isPlantableSpot(sl, pos);
+            case TILL -> isTillableSpot(sl, pos);
+            case BONEMEAL -> isBonemealableCrop(sl, pos, sl.getBlockState(pos));
+        };
+    }
+
+    private FarmTask findNextFarmTask(ServerLevel sl, Player owner) {
+        if (hasValidBuildZone()) {
+            int minX = Math.min(this.zonePos1.getX(), this.zonePos2.getX());
+            int maxX = Math.max(this.zonePos1.getX(), this.zonePos2.getX());
+            int minZ = Math.min(this.zonePos1.getZ(), this.zonePos2.getZ());
+            int maxZ = Math.max(this.zonePos1.getZ(), this.zonePos2.getZ());
+            int minY = Math.min(this.zonePos1.getY(), this.zonePos2.getY()) - 2;
+            int maxY = Math.max(this.zonePos1.getY(), this.zonePos2.getY()) + 3;
+            return scanFarmArea(sl, minX, maxX, minY, maxY, minZ, maxZ);
+        }
+
+        BlockPos center = this.farmOrigin != null ? this.farmOrigin : this.blockPosition();
+        FarmTask found = scanFarmArea(sl,
+                center.getX() - 16, center.getX() + 16,
+                center.getY() - 4, center.getY() + 4,
+                center.getZ() - 16, center.getZ() + 16);
+        if (found != null) {
+            return found;
+        }
+        if (!this.farmTriedOwnerArea && owner != null && owner.level() == this.level()) {
+            this.farmTriedOwnerArea = true;
+            BlockPos oc = owner.blockPosition();
+            if (oc.distSqr(center) > 16.0) {
+                found = scanFarmArea(sl,
+                        oc.getX() - 16, oc.getX() + 16,
+                        oc.getY() - 4, oc.getY() + 4,
+                        oc.getZ() - 16, oc.getZ() + 16);
+                if (found != null) {
+                    this.farmOrigin = oc.immutable();
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private FarmTask scanFarmArea(ServerLevel sl, int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
+        BlockPos origin = this.blockPosition();
+        BlockPos bestHarvest = null;
+        double bestHarvestDist = Double.MAX_VALUE;
+        BlockPos bestPlant = null;
+        double bestPlantDist = Double.MAX_VALUE;
+        BlockPos bestTill = null;
+        double bestTillDist = Double.MAX_VALUE;
+        BlockPos bestBonemeal = null;
+        double bestBonemealDist = Double.MAX_VALUE;
+
+        boolean canPlantFarmland = findPlantableFarmlandSeed() != null;
+        boolean canPlantWart = matchesCropFilter(CropFilter.NETHER_WART) && hasItemInInventory(Items.NETHER_WART);
+        boolean canTill = hasHoe() && canPlantFarmland;
+        boolean canBonemeal = this.farmBonemealUsed < 64 && hasBoneMeal();
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                if (!sl.hasChunkAt(mp.set(x, minY, z))) continue;
+                for (int y = minY; y <= maxY; y++) {
+                    mp.set(x, y, z);
+                    if (this.farmSkipped.contains(mp)) continue;
+                    BlockState st = sl.getBlockState(mp);
+                    double dist = mp.distSqr(origin);
+
+                    if (isHarvestableCrop(sl, mp, st)) {
+                        if (dist < bestHarvestDist) {
+                            bestHarvestDist = dist;
+                            bestHarvest = mp.immutable();
+                        }
+                        continue;
+                    }
+                    if ((canPlantFarmland || canPlantWart) && st.isAir()) {
+                        BlockState below = sl.getBlockState(mp.below());
+                        boolean validPlant = (canPlantFarmland && below.is(Blocks.FARMLAND))
+                                || (canPlantWart && below.is(Blocks.SOUL_SAND));
+                        if (validPlant && dist < bestPlantDist) {
+                            bestPlantDist = dist;
+                            bestPlant = mp.immutable();
+                        }
+                        continue;
+                    }
+                    if (canBonemeal && isBonemealableCrop(sl, mp, st)) {
+                        if (dist < bestBonemealDist) {
+                            bestBonemealDist = dist;
+                            bestBonemeal = mp.immutable();
+                        }
+                        continue;
+                    }
+                    if (canTill && isTillableSpot(sl, mp)) {
+                        if (dist < bestTillDist) {
+                            bestTillDist = dist;
+                            bestTill = mp.immutable();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestHarvest != null) return new FarmTask(bestHarvest, FarmOp.HARVEST);
+        if (bestPlant != null) return new FarmTask(bestPlant, FarmOp.PLANT);
+        if (bestTill != null) return new FarmTask(bestTill, FarmOp.TILL);
+        if (bestBonemeal != null) return new FarmTask(bestBonemeal, FarmOp.BONEMEAL);
+        return null;
+    }
+
+    private boolean isHarvestableCrop(ServerLevel sl, BlockPos pos, BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        if (b instanceof CropBlock crop) {
+            return crop.isMaxAge(st) && matchesCropBlock(b);
+        }
+        if (b == Blocks.NETHER_WART) {
+            return matchesCropFilter(CropFilter.NETHER_WART)
+                    && st.hasProperty(NetherWartBlock.AGE)
+                    && st.getValue(NetherWartBlock.AGE) >= 3;
+        }
+        if (this.currentCropFilter == CropFilter.ANY) {
+            if (b == Blocks.SUGAR_CANE) {
+                return sl.getBlockState(pos.below()).is(Blocks.SUGAR_CANE);
+            }
+            if (b == Blocks.PUMPKIN || b == Blocks.MELON) {
+                for (Direction dir : Direction.Plane.HORIZONTAL) {
+                    if (sl.getBlockState(pos.relative(dir)).getBlock() instanceof AttachedStemBlock) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isPlantableSpot(ServerLevel sl, BlockPos pos) {
+        if (!sl.getBlockState(pos).isAir()) return false;
+        BlockState below = sl.getBlockState(pos.below());
+        if (below.is(Blocks.FARMLAND)) {
+            return findPlantableFarmlandSeed() != null;
+        }
+        if (below.is(Blocks.SOUL_SAND)) {
+            return matchesCropFilter(CropFilter.NETHER_WART) && hasItemInInventory(Items.NETHER_WART);
+        }
+        return false;
+    }
+
+    private boolean isTillableSpot(ServerLevel sl, BlockPos pos) {
+        if (!hasHoe() || findPlantableFarmlandSeed() == null) return false;
+        BlockState st = sl.getBlockState(pos);
+        if (!isTillableBlock(st) || !sl.getBlockState(pos.above()).isAir()) return false;
+        if (isProtectedBuildBlock(pos, st)) return false;
+        if (!isHydrated(sl, pos)) return false;
+        if (!hasValidBuildZone()) {
+            boolean adjacentFarmland = false;
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                if (sl.getBlockState(pos.relative(dir)).is(Blocks.FARMLAND)) {
+                    adjacentFarmland = true;
+                    break;
+                }
+            }
+            if (!adjacentFarmland) return false;
+        }
+        return true;
+    }
+
+    private boolean isBonemealableCrop(ServerLevel sl, BlockPos pos, BlockState st) {
+        if (this.farmBonemealUsed >= 64 || !hasBoneMeal()) return false;
+        if (!(st.getBlock() instanceof CropBlock crop)) return false;
+        if (!matchesCropBlock(st.getBlock())) return false;
+        return crop.isValidBonemealTarget(sl, pos, st);
+    }
+
+    private static boolean isTillableBlock(BlockState st) {
+        return st.is(Blocks.DIRT) || st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.DIRT_PATH);
+    }
+
+    private boolean isHydrated(ServerLevel sl, BlockPos pos) {
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        for (int dx = -4; dx <= 4; dx++) {
+            for (int dz = -4; dz <= 4; dz++) {
+                for (int dy = 0; dy <= 1; dy++) {
+                    mp.set(pos.getX() + dx, pos.getY() + dy, pos.getZ() + dz);
+                    if (sl.hasChunkAt(mp) && sl.getFluidState(mp).is(FluidTags.WATER)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesCropFilter(CropFilter target) {
+        return this.currentCropFilter == CropFilter.ANY || this.currentCropFilter == target;
+    }
+
+    private boolean matchesCropBlock(Block block) {
+        if (this.currentCropFilter == CropFilter.ANY) {
+            return block == Blocks.WHEAT || block == Blocks.CARROTS
+                    || block == Blocks.POTATOES || block == Blocks.BEETROOTS;
+        }
+        return switch (this.currentCropFilter) {
+            case WHEAT -> block == Blocks.WHEAT;
+            case CARROT -> block == Blocks.CARROTS;
+            case POTATO -> block == Blocks.POTATOES;
+            case BEETROOT -> block == Blocks.BEETROOTS;
+            default -> false;
+        };
+    }
+
+    private Item getSeedForCrop(Block cropBlock) {
+        if (cropBlock == Blocks.WHEAT) return Items.WHEAT_SEEDS;
+        if (cropBlock == Blocks.CARROTS) return Items.CARROT;
+        if (cropBlock == Blocks.POTATOES) return Items.POTATO;
+        if (cropBlock == Blocks.BEETROOTS) return Items.BEETROOT_SEEDS;
+        return null;
+    }
+
+    private BlockState getCropStateForSeed(Item seed) {
+        if (seed == Items.WHEAT_SEEDS) return Blocks.WHEAT.defaultBlockState();
+        if (seed == Items.CARROT) return Blocks.CARROTS.defaultBlockState();
+        if (seed == Items.POTATO) return Blocks.POTATOES.defaultBlockState();
+        if (seed == Items.BEETROOT_SEEDS) return Blocks.BEETROOTS.defaultBlockState();
+        return null;
+    }
+
+    private Item findPlantableFarmlandSeed() {
+        return switch (this.currentCropFilter) {
+            case WHEAT -> hasItemInInventory(Items.WHEAT_SEEDS) ? Items.WHEAT_SEEDS : null;
+            case CARROT -> hasItemInInventory(Items.CARROT) ? Items.CARROT : null;
+            case POTATO -> hasItemInInventory(Items.POTATO) ? Items.POTATO : null;
+            case BEETROOT -> hasItemInInventory(Items.BEETROOT_SEEDS) ? Items.BEETROOT_SEEDS : null;
+            case NETHER_WART -> null;
+            case ANY -> {
+                if (hasItemInInventory(Items.WHEAT_SEEDS)) yield Items.WHEAT_SEEDS;
+                if (hasItemInInventory(Items.CARROT)) yield Items.CARROT;
+                if (hasItemInInventory(Items.POTATO)) yield Items.POTATO;
+                if (hasItemInInventory(Items.BEETROOT_SEEDS)) yield Items.BEETROOT_SEEDS;
+                yield null;
+            }
+        };
+    }
+
+    private boolean hasItemInInventory(Item item) {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.is(item)) return true;
+        }
+        return false;
+    }
+
+    private boolean consumeItemFromInventory(Item item) {
+        for (int i = 0; i < this.inventory.getContainerSize(); i++) {
+            ItemStack st = this.inventory.getItem(i);
+            if (!st.isEmpty() && st.is(item)) {
+                st.shrink(1);
+                this.inventory.setChanged();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasBoneMeal() {
+        if (this.equipment.getItem(5).is(Items.BONE_MEAL)) return true;
+        return hasItemInInventory(Items.BONE_MEAL);
+    }
+
+    private boolean consumeBoneMeal() {
+        ItemStack offhand = this.equipment.getItem(5);
+        if (!offhand.isEmpty() && offhand.is(Items.BONE_MEAL)) {
+            offhand.shrink(1);
+            this.equipment.setChanged();
+            syncEquipmentToEntity();
+            syncGearScore();
+            return true;
+        }
+        return consumeItemFromInventory(Items.BONE_MEAL);
+    }
+
+    private BlockPos findFarmStandPos(ServerLevel sl, BlockPos targetPos, BlockPos excludePos) {
+        BlockPos gregPos = this.blockPosition();
+        BlockPos bestSafe = null;
+        double bestSafeScore = Double.MAX_VALUE;
+        BlockPos bestFallback = null;
+        double bestFallbackScore = Double.MAX_VALUE;
+
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                for (int dy = -2; dy <= 1; dy++) {
+                    BlockPos cand = targetPos.offset(dx, dy, dz);
+                    if (excludePos != null && cand.equals(excludePos)) continue;
+                    if (!sl.hasChunkAt(cand) || !isStandableSpot(cand)) continue;
+                    double eyeDistSq = Vec3.atCenterOf(targetPos)
+                            .distanceToSqr(cand.getX() + 0.5, cand.getY() + this.getEyeHeight(), cand.getZ() + 0.5);
+                    if (eyeDistSq > 16.0) continue;
+                    double distY = Math.abs((targetPos.getY() + 0.5) - (cand.getY() + this.getEyeHeight()));
+                    if (distY > 2.5) continue;
+
+                    boolean onFarmland = sl.getBlockState(cand.below()).is(Blocks.FARMLAND);
+                    boolean aboveTarget = cand.getY() > targetPos.getY();
+                    double score = Math.sqrt(cand.distSqr(gregPos)) + Math.sqrt(dx * dx + dz * dz) * 0.6;
+                    if (aboveTarget) score += 2.0;
+
+                    if (!onFarmland && !aboveTarget) {
+                        if (score < bestSafeScore) {
+                            bestSafeScore = score;
+                            bestSafe = cand;
+                        }
+                    } else if (score < bestFallbackScore) {
+                        bestFallbackScore = score;
+                        bestFallback = cand;
+                    }
+                }
+            }
+        }
+        if (bestSafe != null) return bestSafe;
+        if (bestFallback != null) return bestFallback;
+        return targetPos;
+    }
+
     public enum TorchPlaceResult {
         PLACED,
         NO_TORCHES,
@@ -7000,6 +7743,12 @@ public class GregEntity extends PathfinderMob {
                 startSmelting(owner);
                 return true;
             }
+            case FARM -> {
+                CropFilter filter = CropFilter.fromName(next.textA());
+                startFarming(next.amount(), filter);
+                chat(owner, GregSpeech.farmStart(next.amount(), filter.labelRu(), tier));
+                return true;
+            }
             case BUILD_AREA -> {
                 BuildJob job = BuildJob.fromName(next.textA());
                 boolean fence = "FENCE".equalsIgnoreCase(next.textB());
@@ -7088,6 +7837,7 @@ public class GregEntity extends PathfinderMob {
                 || stack.isDamageableItem()
                 || stack.is(Items.TORCH)
                 || stack.is(Items.SOUL_TORCH)
+                || stack.is(Items.BONE_MEAL)
                 || isGregWand(stack);
     }
 
@@ -7392,6 +8142,7 @@ public class GregEntity extends PathfinderMob {
         tag.putInt("StatFish", this.fishCaughtTotal);
         tag.putInt("StatFood", this.foodHuntedTotal);
         tag.putInt("StatOres", this.oresMinedTotal);
+        tag.putInt("StatCrops", this.cropsHarvestedTotal);
         tag.putBoolean("GregAutoTorches", this.autoTorchesEnabled);
         tag.putInt("StatOwnerHits", this.ownerHitsCount);
         tag.putInt("StatGregDeaths", this.gregDeathsCount);
@@ -7426,6 +8177,7 @@ public class GregEntity extends PathfinderMob {
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
         int amountSaved = Math.max(1, Math.min(512, tag.getInt("GregRoutineCount")));
+        int farmAmountSaved = Math.max(0, Math.min(512, tag.getInt("GregRoutineCount")));
         String savedWood = tag.contains("GregRoutineWood")
                 ? tag.getString("GregRoutineWood")
                 : (tag.getBoolean("GregRoutineBirch") ? "birch" : null);
@@ -7433,6 +8185,8 @@ public class GregEntity extends PathfinderMob {
             case "FISH" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, amountSaved);
             case "CHOP_WOOD" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.CHOP_WOOD,
                     amountSaved, (savedWood == null || savedWood.isBlank()) ? null : savedWood, null);
+            case "FARM" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.FARM,
+                    farmAmountSaved, (savedWood == null || savedWood.isBlank()) ? "ANY" : savedWood, null);
             default -> null;
         };
         if (tag.hasUUID("OwnerUUID")) {
@@ -7443,7 +8197,7 @@ public class GregEntity extends PathfinderMob {
                 Mode loaded = Mode.valueOf(tag.getString("GregMode"));
                 this.mode = (loaded == Mode.CHOP_WOOD || loaded == Mode.DELIVERING || loaded == Mode.FISH
                         || loaded == Mode.HUNT_FOOD || loaded == Mode.MINE_ORE || loaded == Mode.SMELT
-                        || loaded == Mode.BUILD || loaded == Mode.GO_HOME
+                        || loaded == Mode.BUILD || loaded == Mode.FARM || loaded == Mode.GO_HOME
                         || loaded == Mode.GO_CONTEXT_POS || loaded == Mode.PICKUP_ITEM)
                         ? Mode.FOLLOW
                         : loaded;
@@ -7476,6 +8230,7 @@ public class GregEntity extends PathfinderMob {
         this.fishCaughtTotal = tag.getInt("StatFish");
         this.foodHuntedTotal = tag.getInt("StatFood");
         this.oresMinedTotal = tag.getInt("StatOres");
+        this.cropsHarvestedTotal = tag.getInt("StatCrops");
         this.autoTorchesEnabled = !tag.contains("GregAutoTorches") || tag.getBoolean("GregAutoTorches");
         this.ownerHitsCount = tag.getInt("StatOwnerHits");
         this.gregDeathsCount = tag.getInt("StatGregDeaths");

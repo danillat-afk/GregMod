@@ -473,7 +473,7 @@ public final class GregAiService {
 
         // Проверка микро-забастовки для рабочих задач
         boolean isWorkAction = switch (actionTag) {
-            case "GUARD", "CHOP_WOOD", "FISH", "HUNT_FOOD",
+            case "GUARD", "CHOP_WOOD", "FISH", "HUNT_FOOD", "FARM",
                  "MINE_ORE", "MINE_COAL", "MINE_IRON", "MINE_COPPER",
                  "MINE_GOLD", "MINE_REDSTONE", "MINE_LAPIS", "MINE_DIAMOND", "MINE_EMERALD",
                  "MINE_TUNNEL", "MINE_DOWN",
@@ -607,6 +607,17 @@ public final class GregAiService {
                 greg.clearQueuedTask();
                 greg.startSmelting(player);
                 return false;
+            }
+            case "FARM" -> {
+                int amount = GregCommandParser.extractAmount(rawPlayerMessage, 0);
+                GregEntity.CropFilter filter = GregEntity.CropFilter.fromName(
+                        GregCommandParser.extractCropFilter(rawPlayerMessage));
+                greg.clearQueuedTask();
+                greg.startFarming(amount, filter);
+                greg.chatToOwner(player, hasAiText
+                        ? aiText
+                        : GregSpeech.farmStart(amount, filter.labelRu(), tier));
+                return hasAiText;
             }
             case "BUILD_FLATTEN" -> {
                 greg.clearQueuedTask();
@@ -768,7 +779,7 @@ public final class GregAiService {
                 + "Опирайся на [К], но не перечисляй его сухо. Ответ: СТРОГО 1–2 коротких предложения (до 180 символов), без markdown, эмодзи, *действий* и '<Грег>'. "
                 + "Если игрок просит выполнить действие своими словами (НЕ просто болтает/спрашивает), начни ответ РОВНО одним тегом из списка: "
                 + "[ACT:FOLLOW] [ACT:STAY] [ACT:GUARD] [ACT:TELEPORT] [ACT:GO_HOME] [ACT:CHOP_WOOD] [ACT:FISH] [ACT:HUNT_FOOD] "
-                + "[ACT:MINE_ORE] [ACT:MINE_COAL] [ACT:MINE_IRON] [ACT:MINE_COPPER] [ACT:MINE_GOLD] [ACT:MINE_REDSTONE] [ACT:MINE_LAPIS] [ACT:MINE_DIAMOND] [ACT:MINE_EMERALD] [ACT:MINE_TUNNEL] [ACT:MINE_DOWN] [ACT:SMELT] "
+                + "[ACT:MINE_ORE] [ACT:MINE_COAL] [ACT:MINE_IRON] [ACT:MINE_COPPER] [ACT:MINE_GOLD] [ACT:MINE_REDSTONE] [ACT:MINE_LAPIS] [ACT:MINE_DIAMOND] [ACT:MINE_EMERALD] [ACT:MINE_TUNNEL] [ACT:MINE_DOWN] [ACT:SMELT] [ACT:FARM] "
                 + "[ACT:BUILD_FLATTEN] [ACT:BUILD_FLOOR] [ACT:BUILD_WALLS] "
                 + "[ACT:BREAK_LOOKED] [ACT:DELIVER_CHEST] [ACT:DELIVER_OWNER] [ACT:PLACE_TORCH] [ACT:TORCHES_ON] [ACT:TORCHES_OFF], "
                 + "затем пробел и реплика. Ставя тег [ACT:...], НЕ отказывайся и НЕ пиши 'я бастую' — ты реально идёшь делать! "
@@ -795,6 +806,7 @@ public final class GregAiService {
         sb.append(" кирка:").append(greg.hasPickaxe() ? "да" : "нет");
         sb.append(" топор:").append(greg.hasAxe() ? "да" : "нет");
         sb.append(" удочка:").append(greg.hasFishingRod() ? "да" : "нет");
+        sb.append(" мотыга:").append(greg.hasHoe() ? "да" : "нет");
         sb.append(" сундук:").append(greg.getLinkedChestPos() != null ? "да" : "нет");
         sb.append(" печь:").append(greg.getLinkedFurnacePos() != null ? "да" : "нет");
         sb.append(" зона:").append(greg.hasValidBuildZone() ? "да" : "нет");

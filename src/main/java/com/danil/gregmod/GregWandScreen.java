@@ -70,11 +70,13 @@ public class GregWandScreen extends Screen {
         addActionBtn(x0 + (w4 + g) * 3, y, w4, mark("Себе", "KEEP".equals(dm)), "DEL_KEEP");
         y += 22;
 
-        // Ряд 3: Профессии
-        addActionBtn(x0, y, w4, "Дерево", "CHOP");
-        addActionBtn(x0 + (w4 + g), y, w4, "Рыбалка", "FISH");
-        addActionBtn(x0 + (w4 + g) * 2, y, w4, "Шахта", "MINE");
-        addActionBtn(x0 + (w4 + g) * 3, y, w4, "Еда", "HUNT");
+        // Ряд 3: Профессии (5 кнопок по 52 пикс. + 4 зазора по 3 пикс. = 272)
+        int w5 = 52;
+        addActionBtn(x0, y, w5, "Дерево", "CHOP");
+        addActionBtn(x0 + (w5 + g), y, w5, "Рыба", "FISH");
+        addActionBtn(x0 + (w5 + g) * 2, y, w5, "Шахта", "MINE");
+        addActionBtn(x0 + (w5 + g) * 3, y, w5, "Еда", "HUNT");
+        addActionBtn(x0 + (w5 + g) * 4, y, w5, "Ферма", "FARM");
         y += 22;
 
         // Ряд 4: Печь, факелы, ТП

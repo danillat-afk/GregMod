@@ -351,6 +351,7 @@ public class GregDialogueEngine {
             case MINE_ORE -> "копает шахту/руду";
             case SMELT -> "переплавляет руду в печке";
             case BUILD -> "строит/выравнивает зону";
+            case FARM -> "работает на ферме";
             case DELIVERING -> "несёт добычу";
             case GO_CONTEXT_POS -> "идёт к указанному месту";
             case PICKUP_ITEM -> "подбирает предмет";
@@ -463,6 +464,11 @@ public class GregDialogueEngine {
                     }
                     case "build" -> {
                         if (greg.getMode() == GregEntity.Mode.BUILD) {
+                            greg.setMode(GregEntity.Mode.FOLLOW);
+                        }
+                    }
+                    case "farm" -> {
+                        if (greg.getMode() == GregEntity.Mode.FARM) {
                             greg.setMode(GregEntity.Mode.FOLLOW);
                         }
                     }

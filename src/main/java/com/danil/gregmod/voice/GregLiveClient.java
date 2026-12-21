@@ -553,7 +553,7 @@ public final class GregLiveClient {
         fn.addProperty("name", "greg_action");
         fn.addProperty("description",
                 "Выполнить игровое действие в мире Minecraft от имени Грега. "
-                        + "Вызывай ТОЛЬКО при явной просьбе или команде игрока (рубка, шахта, рыбалка, охота, движение, "
+                        + "Вызывай ТОЛЬКО при явной просьбе или команде игрока (рубка, шахта, рыбалка, охота, ферма/урожай/посадка, движение, "
                         + "охрана, дом, печь, стройка, факелы, доставка/отдать вещи, отмена задачи, повтор). "
                         + "НЕ вызывай для обычной болтовни, приветствий и вопросов. Одну просьбу выполняй ровно 1 раз.");
 
@@ -567,7 +567,7 @@ public final class GregLiveClient {
         JsonArray actionEnum = new JsonArray();
         for (String a : new String[]{
                 "FOLLOW", "STAY", "GUARD", "TELEPORT", "SET_HOME", "GO_HOME",
-                "CHOP_WOOD", "FISH", "HUNT_FOOD", "MINE_ORE", "SMELT",
+                "CHOP_WOOD", "FISH", "HUNT_FOOD", "MINE_ORE", "SMELT", "FARM",
                 "BUILD_FLATTEN", "BUILD_FLOOR", "BUILD_WALLS", "BUILD_FENCE",
                 "BREAK_LOOKED", "PLACE_TORCH", "TORCHES_ON", "TORCHES_OFF",
                 "DELIVERY_CHEST", "DELIVERY_OWNER", "DELIVERY_KEEP", "DELIVERY_ASK",
@@ -582,8 +582,14 @@ public final class GregLiveClient {
         JsonObject amountProp = new JsonObject();
         amountProp.addProperty("type", "INTEGER");
         amountProp.addProperty("description",
-                "Количество (1..512 для CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE; радиус 2..12 для BUILD_FLATTEN/BUILD_FLOOR; высота 1..6 для BUILD_WALLS).");
+                "Количество (1..512 для CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE; 0 или 1..512 для FARM, где 0 = весь огород; радиус 2..12 для BUILD_FLATTEN/BUILD_FLOOR; высота 1..6 для BUILD_WALLS).");
         props.add("amount", amountProp);
+
+        JsonObject cropProp = new JsonObject();
+        cropProp.addProperty("type", "STRING");
+        cropProp.addProperty("description",
+                "Культура для FARM: ANY, WHEAT, CARROT, POTATO, BEETROOT, NETHER_WART.");
+        props.add("crop_type", cropProp);
 
         JsonObject woodProp = new JsonObject();
         woodProp.addProperty("type", "STRING");
@@ -636,8 +642,8 @@ public final class GregLiveClient {
                 + "если факелы:0 — честно говори, что факелов нет. "
                 + "У тебя есть функция greg_action для выполнения игровых команд. "
                 + "Отличай обычный разговор/вопрос от приказа: для болтовни НЕ вызывай greg_action. "
-                + "Для команды (идти за мной, стой, хватит рубить, наруби N берёзы, копай железо, принеси/отдай вещи, вернись ко мне и т.д.) "
-                + "вызови greg_action ровно 1 раз с точными action, amount, wood_type или ore_type. "
+                + "Для команды (идти за мной, стой, хватит рубить, наруби N берёзы, копай железо, займись фермой/собери урожай/посади пшеницу, принеси/отдай вещи, вернись ко мне и т.д.) "
+                + "вызови greg_action ровно 1 раз с точными action, amount, wood_type, ore_type или crop_type. "
                 + "Не обещай недоступных действий: если такого действия нет среди поддерживаемых, честно скажи, что не умеешь. "
                 + "После ответа функции озвучь РЕАЛЬНЫЙ результат из поля result (если ok=false — честно скажи почему не вышло).";
         if (initialContextSummary.isEmpty()) {
