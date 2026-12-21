@@ -1,5 +1,6 @@
 package com.danil.gregmod;
 
+import com.mojang.blaze3d.vertex.PoseStack;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
@@ -31,9 +32,9 @@ public class GregModClient implements ClientModInitializer {
         );
 
         EntityRendererRegistry.register(GregMod.GREG, context ->
-                new HumanoidMobRenderer<GregEntity, HumanoidModel<GregEntity>>(
+                new HumanoidMobRenderer<GregEntity, GregModel>(
                         context,
-                        new HumanoidModel<>(context.bakeLayer(ModelLayers.PLAYER)),
+                        new GregModel(GregModel.createBodyLayer().bakeRoot()),
                         0.5f
                 ) {
                     {
@@ -44,6 +45,11 @@ public class GregModClient implements ClientModInitializer {
                                 context.getModelManager()
                         ));
                         this.addLayer(new ItemInHandLayer<>(this, context.getItemInHandRenderer()));
+                    }
+
+                    @Override
+                    protected void scale(GregEntity entity, PoseStack poseStack, float partialTick) {
+                        poseStack.scale(1.18f, 0.90f, 1.18f);
                     }
 
                     @Override
