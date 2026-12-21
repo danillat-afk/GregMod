@@ -48,11 +48,18 @@ public final class GregLiveClient {
             int totalTokens
     ) {}
 
+    public record ToolCallRequest(
+            String id,
+            String name,
+            JsonObject args
+    ) {}
+
     public interface Callbacks {
         void onSetupComplete();
         void onAudio48k(short[] samples48k);
         void onInterrupted();
         void onTurnComplete(String outputTranscript);
+        void onToolCall(ToolCallRequest call);
         void onResumptionUpdate(String handle, boolean resumable);
         void onGoAway();
         void onUsage(UsageStats usage);
@@ -79,6 +86,8 @@ public final class GregLiveClient {
     private final Deque<byte[]> preBuffer = new ArrayDeque<>();
     private final Object transcriptLock = new Object();
     private final StringBuilder turnTranscript = new StringBuilder();
+    private final Object toolCallLock = new Object();
+    private final Deque<String> seenToolCallIds = new ArrayDeque<>();
 
     private volatile WebSocket webSocket;
     private volatile boolean pendingStreamEnd = false;
@@ -245,6 +254,26 @@ public final class GregLiveClient {
         enqueueSend("{\"realtimeInput\":{\"audioStreamEnd\":true}}");
     }
 
+    public void sendToolResponse(String callId, String name, boolean ok, String resultText) {
+        if (closed.get() || callId == null || callId.isBlank()) {
+            return;
+        }
+        JsonObject root = new JsonObject();
+        JsonObject toolResp = new JsonObject();
+        JsonArray list = new JsonArray();
+        JsonObject entry = new JsonObject();
+        entry.addProperty("id", callId);
+        entry.addProperty("name", name == null ? "greg_action" : name);
+        JsonObject responseObj = new JsonObject();
+        responseObj.addProperty("ok", ok);
+        responseObj.addProperty("result", resultText == null ? "" : resultText);
+        entry.add("response", responseObj);
+        list.add(entry);
+        toolResp.add("functionResponses", list);
+        root.add("toolResponse", toolResp);
+        enqueueSend(root.toString());
+    }
+
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
@@ -369,6 +398,37 @@ public final class GregLiveClient {
                 callbacks.onUsage(new UsageStats(prompt, resp, thoughts, total));
             }
 
+            if (root.has("toolCallCancellation") && root.get("toolCallCancellation").isJsonObject()) {
+                LOGGER.info("Gemini Live toolCallCancellation received.");
+            }
+
+            if (root.has("toolCall") && root.get("toolCall").isJsonObject()) {
+                JsonObject tc = root.getAsJsonObject("toolCall");
+                if (tc.has("functionCalls") && tc.get("functionCalls").isJsonArray()) {
+                    for (JsonElement el : tc.getAsJsonArray("functionCalls")) {
+                        if (!el.isJsonObject()) continue;
+                        JsonObject fc = el.getAsJsonObject();
+                        String id = (fc.has("id") && fc.get("id").isJsonPrimitive())
+                                ? fc.get("id").getAsString()
+                                : "";
+                        String name = (fc.has("name") && fc.get("name").isJsonPrimitive())
+                                ? fc.get("name").getAsString()
+                                : "";
+                        JsonObject args = (fc.has("args") && fc.get("args").isJsonObject())
+                                ? fc.getAsJsonObject("args")
+                                : new JsonObject();
+                        if (id.isEmpty() || name.isEmpty()) {
+                            continue;
+                        }
+                        if (!markToolCallSeen(id)) {
+                            LOGGER.info("Ignoring duplicate toolCall id={}", id);
+                            continue;
+                        }
+                        callbacks.onToolCall(new ToolCallRequest(id, name, args));
+                    }
+                }
+            }
+
             if (root.has("serverContent") && root.get("serverContent").isJsonObject()) {
                 JsonObject sc = root.getAsJsonObject("serverContent");
 
@@ -478,8 +538,94 @@ public final class GregLiveClient {
         sysInst.add("parts", sysParts);
         setup.add("systemInstruction", sysInst);
 
+        setup.add("tools", buildToolsArray());
+
         root.add("setup", setup);
         return root.toString();
+    }
+
+    private JsonArray buildToolsArray() {
+        JsonArray tools = new JsonArray();
+        JsonObject toolObj = new JsonObject();
+        JsonArray decls = new JsonArray();
+
+        JsonObject fn = new JsonObject();
+        fn.addProperty("name", "greg_action");
+        fn.addProperty("description",
+                "Выполнить игровое действие в мире Minecraft от имени Грега. "
+                        + "Вызывай ТОЛЬКО при явной просьбе или команде игрока (рубка, шахта, рыбалка, охота, движение, "
+                        + "охрана, дом, печь, стройка, факелы, доставка/отдать вещи, отмена задачи, повтор). "
+                        + "НЕ вызывай для обычной болтовни, приветствий и вопросов. Одну просьбу выполняй ровно 1 раз.");
+
+        JsonObject params = new JsonObject();
+        params.addProperty("type", "OBJECT");
+        JsonObject props = new JsonObject();
+
+        JsonObject actionProp = new JsonObject();
+        actionProp.addProperty("type", "STRING");
+        actionProp.addProperty("description", "Код действия Грега.");
+        JsonArray actionEnum = new JsonArray();
+        for (String a : new String[]{
+                "FOLLOW", "STAY", "GUARD", "TELEPORT", "SET_HOME", "GO_HOME",
+                "CHOP_WOOD", "FISH", "HUNT_FOOD", "MINE_ORE", "SMELT",
+                "BUILD_FLATTEN", "BUILD_FLOOR", "BUILD_WALLS", "BUILD_FENCE",
+                "BREAK_LOOKED", "PLACE_TORCH", "TORCHES_ON", "TORCHES_OFF",
+                "DELIVERY_CHEST", "DELIVERY_OWNER", "DELIVERY_KEEP", "DELIVERY_ASK",
+                "GIVE_WAND", "CANCEL_TASK", "REPEAT_TASK", "STATUS",
+                "GO_THERE", "ATTACK_TARGET", "PICKUP_ITEM"
+        }) {
+            actionEnum.add(a);
+        }
+        actionProp.add("enum", actionEnum);
+        props.add("action", actionProp);
+
+        JsonObject amountProp = new JsonObject();
+        amountProp.addProperty("type", "INTEGER");
+        amountProp.addProperty("description",
+                "Количество (1..512 для CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE; радиус 2..12 для BUILD_FLATTEN/BUILD_FLOOR; высота 1..6 для BUILD_WALLS).");
+        props.add("amount", amountProp);
+
+        JsonObject woodProp = new JsonObject();
+        woodProp.addProperty("type", "STRING");
+        woodProp.addProperty("description",
+                "Порода дерева для CHOP_WOOD: oak, birch, spruce, jungle, acacia, dark_oak, mangrove, cherry.");
+        props.add("wood_type", woodProp);
+
+        JsonObject oreProp = new JsonObject();
+        oreProp.addProperty("type", "STRING");
+        oreProp.addProperty("description",
+                "Руда для MINE_ORE: ANY, COAL, IRON, COPPER, GOLD, REDSTONE, LAPIS, DIAMOND, EMERALD.");
+        props.add("ore_type", oreProp);
+
+        JsonObject styleProp = new JsonObject();
+        styleProp.addProperty("type", "STRING");
+        styleProp.addProperty("description",
+                "Стиль шахты для MINE_ORE: AUTO, TUNNEL, STAIR_DOWN.");
+        props.add("mine_style", styleProp);
+
+        params.add("properties", props);
+        JsonArray req = new JsonArray();
+        req.add("action");
+        params.add("required", req);
+
+        fn.add("parameters", params);
+        decls.add(fn);
+        toolObj.add("functionDeclarations", decls);
+        tools.add(toolObj);
+        return tools;
+    }
+
+    private boolean markToolCallSeen(String id) {
+        synchronized (toolCallLock) {
+            if (seenToolCallIds.contains(id)) {
+                return false;
+            }
+            while (seenToolCallIds.size() >= 32) {
+                seenToolCallIds.pollFirst();
+            }
+            seenToolCallIds.addLast(id);
+            return true;
+        }
     }
 
     private String buildSystemInstruction() {
@@ -488,8 +634,12 @@ public final class GregLiveClient {
                 + "Отвечай коротко: 1–2 живых предложения, без markdown, звёздочек, эмодзи, *действий*, '<Грег>' и тегов [ACT:...]. "
                 + "Если указано крыша:да или дома:да — ты под крышей, не говори что вы под открытым небом или мокнете; "
                 + "если факелы:0 — честно говори, что факелов нет. "
-                + "Сейчас ты общаешься с игроком только голосом: не обещай, что уже пошёл выполнять действие в мире, "
-                + "и при просьбе что-то сделать отшутись или скажи, что пока команды голосом не включены (напиши в чат).";
+                + "У тебя есть функция greg_action для выполнения игровых команд. "
+                + "Отличай обычный разговор/вопрос от приказа: для болтовни НЕ вызывай greg_action. "
+                + "Для команды (идти за мной, стой, хватит рубить, наруби N берёзы, копай железо, принеси/отдай вещи, вернись ко мне и т.д.) "
+                + "вызови greg_action ровно 1 раз с точными action, amount, wood_type или ore_type. "
+                + "Не обещай недоступных действий: если такого действия нет среди поддерживаемых, честно скажи, что не умеешь. "
+                + "После ответа функции озвучь РЕАЛЬНЫЙ результат из поля result (если ok=false — честно скажи почему не вышло).";
         if (initialContextSummary.isEmpty()) {
             return base;
         }

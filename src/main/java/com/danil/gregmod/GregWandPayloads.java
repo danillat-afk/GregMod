@@ -18,7 +18,10 @@ public final class GregWandPayloads {
             String homeText,
             String zoneText,
             boolean autoTorches,
-            String deliveryMode
+            String deliveryMode,
+            boolean voiceSubtitles,
+            int voiceLimitPercent,
+            String voiceName
     ) implements CustomPacketPayload {
 
         public static final Type<WandStateS2C> TYPE = new Type<>(
@@ -35,6 +38,9 @@ public final class GregWandPayloads {
                     buf.writeUtf(p.zoneText, 128);
                     buf.writeBoolean(p.autoTorches);
                     buf.writeUtf(p.deliveryMode, 32);
+                    buf.writeBoolean(p.voiceSubtitles);
+                    buf.writeVarInt(p.voiceLimitPercent);
+                    buf.writeUtf(p.voiceName, 32);
                 },
                 buf -> new WandStateS2C(
                         buf.readBoolean(),
@@ -44,6 +50,9 @@ public final class GregWandPayloads {
                         buf.readUtf(128),
                         buf.readUtf(128),
                         buf.readBoolean(),
+                        buf.readUtf(32),
+                        buf.readBoolean(),
+                        buf.readVarInt(),
                         buf.readUtf(32)
                 )
         );

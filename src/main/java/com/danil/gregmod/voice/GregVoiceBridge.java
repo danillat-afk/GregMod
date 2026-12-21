@@ -16,6 +16,7 @@ public final class GregVoiceBridge {
         void onServerStopping();
         void setPlayerVoiceEnabled(ServerPlayer player, boolean enabled);
         String getVoiceStatusLine(ServerPlayer player);
+        int getApproxRemainingLimitPercent();
     }
 
     private static volatile VoiceHooks hooks;
@@ -72,5 +73,13 @@ public final class GregVoiceBridge {
             return "Голос: Simple Voice Chat не установлен (опциональная зависимость).";
         }
         return h.getVoiceStatusLine(player);
+    }
+
+    public static int getApproxRemainingLimitPercent() {
+        VoiceHooks h = hooks;
+        if (h == null) {
+            return -1;
+        }
+        return h.getApproxRemainingLimitPercent();
     }
 }

@@ -3,6 +3,7 @@ package com.danil.gregmod.voice;
 import com.danil.gregmod.GregAiService;
 import com.danil.gregmod.GregEntity;
 import com.danil.gregmod.GregMod;
+import com.google.gson.JsonObject;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.audiochannel.AudioPlayer;
 import de.maxhenkel.voicechat.api.audiochannel.EntityAudioChannel;
@@ -41,6 +42,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
     private final ScheduledExecutorService audioWorker;
     private final ScheduledExecutorService reaper;
     private final ConcurrentHashMap<UUID, PlayerSession> sessions = new ConcurrentHashMap<>();
+    private final GregVoiceQuotaTracker quotaTracker = new GregVoiceQuotaTracker();
 
     public GregVoiceSessionManager(VoicechatServerApi api) {
         this.api = api;
@@ -204,8 +206,11 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         boolean hasResume = s != null && s.resumptionHandle != null
                 && (System.currentTimeMillis() - s.resumptionSavedAtMs) < RESUMPTION_HANDLE_TTL_MS;
 
+        int pct = getApproxRemainingLimitPercent();
+        String pctStr = pct < 0 ? "—" : (pct + "%");
+
         return String.format(Locale.ROOT,
-                "Голос: %s | SVC: ок | Модель: %s | Голос: %s | Радиус: %dб | Субтитры: %s | Ключ: %s | Сессия: %s | Resume: %s | Ходов: %d | Токены: посл=%d сессия=%d всего=%d",
+                "Голос: %s | SVC: ок | Модель: %s | Голос: %s | Радиус: %dб | Субтитры: %s | Ключ: %s | Сессия: %s | Resume: %s | Лимит(~): %s | Ходов: %d | Токены: посл=%d сессия=%d всего=%d",
                 (cfg.enabled() && playerOn) ? "вкл" : "выкл",
                 cfg.model().replace("models/", ""),
                 cfg.voiceName(),
@@ -214,10 +219,19 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                 hasKey ? "есть" : "нет",
                 connected ? "онлайн" : "ожидание",
                 hasResume ? "да" : "нет",
+                pctStr,
                 turns,
                 lastTotal,
                 sessionTok,
                 totalTok
+        );
+    }
+
+    @Override
+    public int getApproxRemainingLimitPercent() {
+        return quotaTracker.getRemainingPercent(
+                System.currentTimeMillis(),
+                GregAiService.getVoiceConfig().inputTpmLimit()
         );
     }
 
@@ -305,7 +319,8 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                             if (s.playbackBuffer.hasPendingData()) {
                                 ensureAudioPlayerRunning(s);
                             }
-                            if (cfg.subtitles() && outputTranscript != null && !outputTranscript.isBlank()) {
+                            if (GregAiService.getVoiceConfig().subtitles()
+                                    && outputTranscript != null && !outputTranscript.isBlank()) {
                                 MinecraftServer srv = s.server;
                                 if (srv != null) {
                                     srv.execute(() -> {
@@ -316,6 +331,48 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                                     });
                                 }
                             }
+                        }
+
+                        @Override
+                        public void onToolCall(GregLiveClient.ToolCallRequest call) {
+                            s.lastActivityMs = System.currentTimeMillis();
+                            GregLiveClient c = holder[0];
+                            if (c == null) {
+                                return;
+                            }
+                            if (!"greg_action".equals(call.name())) {
+                                c.sendToolResponse(call.id(), call.name(), false, "Неизвестная функция.");
+                                return;
+                            }
+                            MinecraftServer srv = s.server;
+                            if (srv == null) {
+                                c.sendToolResponse(call.id(), call.name(), false, "Сервер недоступен.");
+                                return;
+                            }
+                            JsonObject args = call.args();
+                            String action = readJsonString(args, "action", "");
+                            int amount = readJsonInt(args, "amount", 0);
+                            String woodType = readJsonString(args, "wood_type", null);
+                            String oreType = readJsonString(args, "ore_type", null);
+                            String mineStyle = readJsonString(args, "mine_style", null);
+
+                            srv.execute(() -> {
+                                ServerPlayer p = srv.getPlayerList().getPlayer(s.playerId);
+                                if (p == null) {
+                                    c.sendToolResponse(call.id(), call.name(), false, "Игрок не в сети.");
+                                    return;
+                                }
+                                if (!s.voiceEnabled || !GregAiService.getVoiceConfig().enabled()) {
+                                    c.sendToolResponse(call.id(), call.name(), false, "Голосовой режим отключён.");
+                                    return;
+                                }
+                                GregMod.VoiceCommandResult res = GregMod.executeVoiceToolAction(
+                                        p, action, amount, woodType, oreType, mineStyle
+                                );
+                                LOGGER.info("Voice toolCall {} (action={}, amount={}, wood={}, ore={}, style={}) -> ok={} {}",
+                                        call.id(), action, amount, woodType, oreType, mineStyle, res.ok(), res.resultText());
+                                c.sendToolResponse(call.id(), call.name(), res.ok(), res.resultText());
+                            });
                         }
 
                         @Override
@@ -337,6 +394,12 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onUsage(GregLiveClient.UsageStats usage) {
+                            quotaTracker.recordUsage(
+                                    System.currentTimeMillis(),
+                                    usage.promptTokens(),
+                                    usage.responseTokens(),
+                                    usage.totalTokens()
+                            );
                             if (usage.promptTokens() >= 0) {
                                 s.lastPromptTokens.set(usage.promptTokens());
                             }
@@ -501,6 +564,28 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         }
         s.lastNoticeMs = now;
         GregMod.sayVoice(player, msg);
+    }
+
+    private static String readJsonString(JsonObject obj, String key, String fallback) {
+        if (obj == null || !obj.has(key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        try {
+            return obj.get(key).getAsString();
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static int readJsonInt(JsonObject obj, String key, int fallback) {
+        if (obj == null || !obj.has(key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        try {
+            return obj.get(key).getAsInt();
+        } catch (Exception e) {
+            return fallback;
+        }
     }
 
     private static final class PlayerSession {

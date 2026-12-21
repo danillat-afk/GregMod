@@ -73,6 +73,10 @@ public final class GregAiService {
     private record ChatTurn(String role, String text, long timestampMs) {}
     private record ParsedAiReply(String actionTag, String text) {}
 
+    public static final List<String> SUPPORTED_VOICES = List.of(
+            "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Zephyr", "Leda", "Orus"
+    );
+
     public record VoiceConfig(
             boolean enabled,
             String model,
@@ -81,7 +85,8 @@ public final class GregAiService {
             boolean subtitles,
             int idleTimeoutSeconds,
             int compressionTriggerTokens,
-            int compressionTargetTokens
+            int compressionTargetTokens,
+            int inputTpmLimit
     ) {}
 
     private static final class Config {
@@ -99,6 +104,7 @@ public final class GregAiService {
         Integer voiceIdleTimeoutSeconds = 60;
         Integer voiceCompressionTriggerTokens = 25600;
         Integer voiceCompressionTargetTokens = 12800;
+        Integer voiceInputTpmLimit = 65000;
     }
 
     public static long markNewPlayerMessage(UUID playerId) {
@@ -195,6 +201,9 @@ public final class GregAiService {
                 cfg.voiceCompressionTargetTokens = clamp(
                         parsed.voiceCompressionTargetTokens != null ? parsed.voiceCompressionTargetTokens : 12800,
                         4000, maxTarget);
+                cfg.voiceInputTpmLimit = clamp(
+                        parsed.voiceInputTpmLimit != null ? parsed.voiceInputTpmLimit : 65000,
+                        5000, 1000000);
             }
         } catch (Exception e) {
             LOGGER.warn("Не удалось прочитать config/gregmod.json ({}). Используются настройки по умолчанию.", e.getMessage());
@@ -227,8 +236,47 @@ public final class GregAiService {
                 c.voiceSubtitles == null || c.voiceSubtitles,
                 clamp(c.voiceIdleTimeoutSeconds != null ? c.voiceIdleTimeoutSeconds : 60, 15, 300),
                 clamp(c.voiceCompressionTriggerTokens != null ? c.voiceCompressionTriggerTokens : 25600, 8000, 100000),
-                clamp(c.voiceCompressionTargetTokens != null ? c.voiceCompressionTargetTokens : 12800, 4000, 50000)
+                clamp(c.voiceCompressionTargetTokens != null ? c.voiceCompressionTargetTokens : 12800, 4000, 50000),
+                clamp(c.voiceInputTpmLimit != null ? c.voiceInputTpmLimit : 65000, 5000, 1000000)
         );
+    }
+
+    public static synchronized boolean toggleVoiceSubtitles() {
+        if (!initialized) {
+            init();
+        }
+        boolean next = !(config.voiceSubtitles == null || config.voiceSubtitles);
+        config.voiceSubtitles = next;
+        saveConfigLocked();
+        return next;
+    }
+
+    public static synchronized String cycleVoiceName() {
+        if (!initialized) {
+            init();
+        }
+        String current = (config.voiceName == null || config.voiceName.isBlank()) ? "Puck" : config.voiceName.trim();
+        int idx = 0;
+        for (int i = 0; i < SUPPORTED_VOICES.size(); i++) {
+            if (SUPPORTED_VOICES.get(i).equalsIgnoreCase(current)) {
+                idx = i;
+                break;
+            }
+        }
+        String next = SUPPORTED_VOICES.get((idx + 1) % SUPPORTED_VOICES.size());
+        config.voiceName = next;
+        saveConfigLocked();
+        return next;
+    }
+
+    private static synchronized void saveConfigLocked() {
+        try {
+            Path configPath = FabricLoader.getInstance().getConfigDir().resolve("gregmod.json");
+            Files.createDirectories(configPath.getParent());
+            Files.writeString(configPath, GSON.toJson(config), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            LOGGER.warn("Не удалось сохранить config/gregmod.json: {}", e.getMessage());
+        }
     }
 
     public static String getApiKeyForVoice() {
