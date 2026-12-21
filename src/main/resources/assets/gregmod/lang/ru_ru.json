@@ -1,3 +1,5 @@
 {
-  "item.gregmod.greg_wand": "Жезл Грега"
+  "item.gregmod.greg_wand": "Жезл Грега",
+  "key.categories.gregmod": "GregMod",
+  "key.gregmod.voice_ptt": "Голос с Грегом (Push-to-Talk)"
 }

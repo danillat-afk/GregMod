@@ -77,6 +77,7 @@
 
 ## 6\. Куда развиваем дальше
 
+* **Голос (Этапы 1–2 реализованы, без голосовых команд):** опциональная интеграция с Simple Voice Chat (`compileOnly "de.maxhenkel.voicechat:voicechat-api:2.5.36"`, `suggests: { "voicechat": ">=2.5.0" }`) в пакете `com.danil.gregmod.voice` (`GregVoicePlugin`, `GregVoiceSessionManager`, `GregVoiceBridge`, `GregVoiceAudio`, `GregVoicePayloads`, `GregLiveClient`). Модель `models/gemini-3.1-flash-live-preview`, голос `Puck`, отдельная переназначаемая кнопка PTT (`G` по умолчанию, `key.gregmod.voice_ptt`), радиус 24 бл., 3D-звук `EntityAudioChannel` от Грега, субтитры в чате, мгновенное перебивание (barge-in), `sessionResumption` + `contextWindowCompression`, авто-отключение через 60 с тишины, учёт токенов через `usageMetadata` (`/greg voice on|off|status`). Выполнение игровых команд голосом (Этап 3) ещё не включено.
 * Новые профессии на базе существующего `Mode`, общей навигации, доставки и износа: **Фермер (`FARM`)** (сбор, пересад, костная мука); позже базовые функции **строителя** (выравнивание площадок).
 * Доработки: блок щитом из левой руки, прокачка уровней/опыта, выдача конкретного предмета по команде из чата (`грег дай еду`), счётчик статистики/косяков.
 

@@ -73,12 +73,32 @@ public final class GregAiService {
     private record ChatTurn(String role, String text, long timestampMs) {}
     private record ParsedAiReply(String actionTag, String text) {}
 
+    public record VoiceConfig(
+            boolean enabled,
+            String model,
+            String voiceName,
+            int radiusBlocks,
+            boolean subtitles,
+            int idleTimeoutSeconds,
+            int compressionTriggerTokens,
+            int compressionTargetTokens
+    ) {}
+
     private static final class Config {
         boolean aiEnabled = true;
         String apiKey = "";
         int maxRequestsPerMinute = 6;
         int cooldownSeconds = 2;
         int timeoutSeconds = 8;
+
+        Boolean voiceEnabled = true;
+        String voiceModel = "models/gemini-3.1-flash-live-preview";
+        String voiceName = "Puck";
+        Integer voiceRadiusBlocks = 24;
+        Boolean voiceSubtitles = true;
+        Integer voiceIdleTimeoutSeconds = 60;
+        Integer voiceCompressionTriggerTokens = 25600;
+        Integer voiceCompressionTargetTokens = 12800;
     }
 
     public static long markNewPlayerMessage(UUID playerId) {
@@ -156,6 +176,25 @@ public final class GregAiService {
                 cfg.apiKey = parsed.apiKey == null ? "" : parsed.apiKey.trim();
                 cfg.cooldownSeconds = clamp(parsed.cooldownSeconds, 1, 30);
                 cfg.timeoutSeconds = clamp(parsed.timeoutSeconds, 3, 20);
+
+                cfg.voiceEnabled = parsed.voiceEnabled != null ? parsed.voiceEnabled : true;
+                cfg.voiceModel = (parsed.voiceModel != null && !parsed.voiceModel.trim().isEmpty())
+                        ? normalizeModelName(parsed.voiceModel.trim())
+                        : "models/gemini-3.1-flash-live-preview";
+                cfg.voiceName = (parsed.voiceName != null && !parsed.voiceName.trim().isEmpty())
+                        ? parsed.voiceName.trim()
+                        : "Puck";
+                cfg.voiceRadiusBlocks = clamp(parsed.voiceRadiusBlocks != null ? parsed.voiceRadiusBlocks : 24, 4, 64);
+                cfg.voiceSubtitles = parsed.voiceSubtitles != null ? parsed.voiceSubtitles : true;
+                cfg.voiceIdleTimeoutSeconds = clamp(
+                        parsed.voiceIdleTimeoutSeconds != null ? parsed.voiceIdleTimeoutSeconds : 60, 15, 300);
+                cfg.voiceCompressionTriggerTokens = clamp(
+                        parsed.voiceCompressionTriggerTokens != null ? parsed.voiceCompressionTriggerTokens : 25600,
+                        8000, 100000);
+                int maxTarget = Math.min(50000, cfg.voiceCompressionTriggerTokens);
+                cfg.voiceCompressionTargetTokens = clamp(
+                        parsed.voiceCompressionTargetTokens != null ? parsed.voiceCompressionTargetTokens : 12800,
+                        4000, maxTarget);
             }
         } catch (Exception e) {
             LOGGER.warn("Не удалось прочитать config/gregmod.json ({}). Используются настройки по умолчанию.", e.getMessage());
@@ -167,6 +206,43 @@ public final class GregAiService {
         if (value < min) return min;
         if (value > max) return max;
         return value;
+    }
+
+    private static String normalizeModelName(String model) {
+        return model.startsWith("models/") ? model : ("models/" + model);
+    }
+
+    public static VoiceConfig getVoiceConfig() {
+        if (!initialized) {
+            init();
+        }
+        Config c = config;
+        return new VoiceConfig(
+                c.voiceEnabled == null || c.voiceEnabled,
+                (c.voiceModel == null || c.voiceModel.isBlank())
+                        ? "models/gemini-3.1-flash-live-preview"
+                        : normalizeModelName(c.voiceModel.trim()),
+                (c.voiceName == null || c.voiceName.isBlank()) ? "Puck" : c.voiceName.trim(),
+                clamp(c.voiceRadiusBlocks != null ? c.voiceRadiusBlocks : 24, 4, 64),
+                c.voiceSubtitles == null || c.voiceSubtitles,
+                clamp(c.voiceIdleTimeoutSeconds != null ? c.voiceIdleTimeoutSeconds : 60, 15, 300),
+                clamp(c.voiceCompressionTriggerTokens != null ? c.voiceCompressionTriggerTokens : 25600, 8000, 100000),
+                clamp(c.voiceCompressionTargetTokens != null ? c.voiceCompressionTargetTokens : 12800, 4000, 50000)
+        );
+    }
+
+    public static String getApiKeyForVoice() {
+        if (!initialized) {
+            init();
+        }
+        return getActiveApiKey();
+    }
+
+    public static String buildContextSummaryForVoice(GregEntity greg, ServerPlayer player) {
+        if (greg == null || player == null) {
+            return "";
+        }
+        return buildContextSummary(greg, player, null);
     }
 
     private static String getActiveApiKey() {

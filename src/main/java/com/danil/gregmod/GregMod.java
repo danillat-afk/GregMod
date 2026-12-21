@@ -1,9 +1,12 @@
 package com.danil.gregmod;
 
+import com.danil.gregmod.voice.GregVoiceBridge;
+import com.danil.gregmod.voice.GregVoicePayloads;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
@@ -78,14 +81,21 @@ public class GregMod implements ModInitializer {
         FabricDefaultAttributeRegistry.register(GREG, GregEntity.createAttributes());
         GregAiService.init();
 
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-                GregAiService.onPlayerDisconnect(handler.player.getUUID())
-        );
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            GregAiService.onPlayerDisconnect(handler.player.getUUID());
+            GregVoiceBridge.onPlayerDisconnect(handler.player.getUUID());
+        });
+
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> GregVoiceBridge.onServerStopping());
 
         PayloadTypeRegistry.playS2C().register(GregWandPayloads.WandStateS2C.TYPE, GregWandPayloads.WandStateS2C.CODEC);
         PayloadTypeRegistry.playC2S().register(GregWandPayloads.WandActionC2S.TYPE, GregWandPayloads.WandActionC2S.CODEC);
+        PayloadTypeRegistry.playC2S().register(GregVoicePayloads.VoicePttC2S.TYPE, GregVoicePayloads.VoicePttC2S.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(GregWandPayloads.WandActionC2S.TYPE, (payload, context) ->
                 context.server().execute(() -> handleWandAction(context.player(), payload.actionId()))
+        );
+        ServerPlayNetworking.registerGlobalReceiver(GregVoicePayloads.VoicePttC2S.TYPE, (payload, context) ->
+                context.server().execute(() -> GregVoiceBridge.onPttState(context.player(), payload.active()))
         );
 
         // Свидетель: игрок поджигает крипера огнивом или огненным шаром рядом с Грегом
@@ -414,6 +424,27 @@ public class GregMod implements ModInitializer {
                             .then(Commands.literal("off").executes(ctx -> {
                                 executeAction(ctx.getSource().getPlayerOrException(),
                                         new GregCommandParser.ParsedCommand(GregCommandParser.Action.TORCHES_OFF, 0), true, "");
+                                return 1;
+                            }))
+                    )
+                    .then(Commands.literal("voice")
+                            .then(Commands.literal("on").executes(ctx -> {
+                                ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                if (!GregVoiceBridge.setPlayerVoiceEnabled(player, true)) {
+                                    player.displayClientMessage(Component.literal(GregVoiceBridge.getVoiceStatusLine(player)), false);
+                                }
+                                return 1;
+                            }))
+                            .then(Commands.literal("off").executes(ctx -> {
+                                ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                if (!GregVoiceBridge.setPlayerVoiceEnabled(player, false)) {
+                                    player.displayClientMessage(Component.literal(GregVoiceBridge.getVoiceStatusLine(player)), false);
+                                }
+                                return 1;
+                            }))
+                            .then(Commands.literal("status").executes(ctx -> {
+                                ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                player.displayClientMessage(Component.literal(GregVoiceBridge.getVoiceStatusLine(player)), false);
                                 return 1;
                             }))
                     )
@@ -911,6 +942,12 @@ public class GregMod implements ModInitializer {
             default -> {}
         }
         openWandMenu(player);
+    }
+
+    public static void sayVoice(ServerPlayer player, String text) {
+        if (player != null && text != null && !text.isBlank()) {
+            player.displayClientMessage(Component.literal("<Грег> " + text), false);
+        }
     }
 
     private void say(ServerPlayer player, String text) {

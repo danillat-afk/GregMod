@@ -1,3 +1,5 @@
 {
-  "item.gregmod.greg_wand": "Greg's Wand"
+  "item.gregmod.greg_wand": "Greg's Wand",
+  "key.categories.gregmod": "GregMod",
+  "key.gregmod.voice_ptt": "Talk to Greg (Push-to-Talk)"
 }
