@@ -46,6 +46,12 @@ public class GregNavigator {
         BLOCKED
     }
 
+    private enum BreakResult {
+        IN_PROGRESS,
+        BROKEN,
+        FAILED
+    }
+
     private BlockPos currentGoal = null;
     private List<GregAStar.Step> steps = Collections.emptyList();
     private int stepIndex = 0;
@@ -82,6 +88,8 @@ public class GregNavigator {
 
     // Позиции (нижняя половина для дверей) и тик открытия; НЕ очищается в reset(greg)
     private final Map<BlockPos, Integer> openedDoors = new HashMap<>();
+    // Блоки, которые сервер отказался ломать (например, приват/защита); очищается при превышении лимита
+    private final Set<Long> failedBreakBlocks = new HashSet<>();
 
     public boolean isActive() {
         return this.escapeStairsActive
@@ -325,10 +333,15 @@ public class GregNavigator {
                 this.suffocationBreakPos = null;
                 return false;
             }
-            if (tickBreakBlock(greg, this.suffocationBreakPos, st, owner)) {
+            BreakResult res = tickBreakBlock(greg, this.suffocationBreakPos, st, owner);
+            if (res == BreakResult.BROKEN) {
                 this.suffocationBreakPos = null;
                 this.failedPlans = 0;
                 this.escapeStepTicks = 0;
+                return false;
+            }
+            if (res == BreakResult.FAILED) {
+                this.suffocationBreakPos = null;
                 return false;
             }
             return true;
@@ -340,10 +353,15 @@ public class GregNavigator {
             if (st.isSolid() && !(b instanceof DoorBlock) && !(b instanceof FenceGateBlock)
                     && greg.canBreakNavBlock(pos, st)) {
                 this.suffocationBreakPos = pos.immutable();
-                if (tickBreakBlock(greg, this.suffocationBreakPos, st, owner)) {
+                BreakResult res = tickBreakBlock(greg, this.suffocationBreakPos, st, owner);
+                if (res == BreakResult.BROKEN) {
                     this.suffocationBreakPos = null;
                     this.failedPlans = 0;
                     this.escapeStepTicks = 0;
+                    return false;
+                }
+                if (res == BreakResult.FAILED) {
+                    this.suffocationBreakPos = null;
                     return false;
                 }
                 return true;
@@ -443,7 +461,7 @@ public class GregNavigator {
             boolean allowModifyWorld
     ) {
         BlockPos start = greg.blockPosition();
-        WorldGridView grid = new WorldGridView(greg);
+        WorldGridView grid = new WorldGridView(greg, this.failedBreakBlocks);
         boolean undergroundClimb = isUndergroundClimb(greg, goalPos);
 
         // Шаг 0: под землёй сначала пытаемся вернуться по собственным верхним «хлебным крошкам»
@@ -532,7 +550,7 @@ public class GregNavigator {
             return false;
         }
         BlockPos start = greg.blockPosition();
-        WorldGridView grid = new WorldGridView(greg);
+        WorldGridView grid = new WorldGridView(greg, this.failedBreakBlocks);
         boolean undergroundClimb = isUndergroundClimb(greg, goalPos);
         boolean canPlace = greg.hasDisposableNavBlocks();
 
@@ -710,10 +728,20 @@ public class GregNavigator {
                 }
                 return Status.MOVING;
             }
-            if (tickBreakBlock(greg, bp, st, owner)) {
+            BreakResult res = tickBreakBlock(greg, bp, st, owner);
+            if (res == BreakResult.BROKEN) {
                 this.escapeBreakIndex++;
                 this.failedPlans = 0;
                 this.escapeStepTicks = 0;
+            } else if (res == BreakResult.FAILED) {
+                this.escapeDir = this.escapeDir.getClockWise();
+                this.escapeTurnCount++;
+                this.escapeTargetPos = null;
+                clearBreakProgress(greg);
+                if (this.escapeTurnCount >= 4) {
+                    this.escapeStairsActive = false;
+                    return Status.BLOCKED;
+                }
             }
             return Status.MOVING;
         }
@@ -804,8 +832,11 @@ public class GregNavigator {
                 if (!greg.canBreakNavBlock(bp, bs)) {
                     return abortCurrentPlanAndEscalate(greg, goalPos, speed, allowModifyWorld, owner, true);
                 }
-                if (tickBreakBlock(greg, bp, bs, owner)) {
+                BreakResult res = tickBreakBlock(greg, bp, bs, owner);
+                if (res == BreakResult.BROKEN) {
                     this.breakSubIndex++;
+                } else if (res == BreakResult.FAILED) {
+                    return abortCurrentPlanAndEscalate(greg, goalPos, speed, allowModifyWorld, owner, true);
                 }
                 return Status.MOVING;
             }
@@ -970,9 +1001,9 @@ public class GregNavigator {
         }
     }
 
-    private boolean tickBreakBlock(GregEntity greg, BlockPos pos, BlockState st, Player owner) {
+    private BreakResult tickBreakBlock(GregEntity greg, BlockPos pos, BlockState st, Player owner) {
         if (!(greg.level() instanceof ServerLevel sl)) {
-            return true;
+            return BreakResult.BROKEN;
         }
         greg.getNavigation().stop();
         greg.ensureBestToolForBlock(st);
@@ -995,12 +1026,20 @@ public class GregNavigator {
 
         if (this.breakProgress >= this.breakDuration) {
             sl.destroyBlockProgress(greg.getId(), pos, -1);
-            greg.breakNavBlockWithDrops(sl, pos, st, owner);
+            boolean broken = greg.breakNavBlockWithDrops(sl, pos, st, owner);
             this.breakingPos = null;
             this.breakProgress = 0;
-            return true;
+            if (!broken) {
+                if (this.failedBreakBlocks.size() >= 64) {
+                    this.failedBreakBlocks.clear();
+                }
+                this.failedBreakBlocks.add(GregAStar.pack(pos.getX(), pos.getY(), pos.getZ()));
+                greg.blacklistBlock(pos);
+                return BreakResult.FAILED;
+            }
+            return BreakResult.BROKEN;
         }
-        return false;
+        return BreakResult.IN_PROGRESS;
     }
 
     private void tryOpenDoorOrGate(GregEntity greg, Level level, BlockPos pos) {
@@ -1071,13 +1110,15 @@ public class GregNavigator {
     private static final class WorldGridView implements GregAStar.GridView {
         private final GregEntity greg;
         private final Level level;
+        private final Set<Long> failedBreakBlocks;
         private final BlockPos.MutableBlockPos mutable = new BlockPos.MutableBlockPos();
         private final Map<Long, Byte> blockCache = new HashMap<>(1024);
         private final Map<Long, Boolean> breakCache = new HashMap<>(256);
 
-        WorldGridView(GregEntity greg) {
+        WorldGridView(GregEntity greg, Set<Long> failedBreakBlocks) {
             this.greg = greg;
             this.level = greg.level();
+            this.failedBreakBlocks = failedBreakBlocks;
         }
 
         @Override
@@ -1138,6 +1179,10 @@ public class GregNavigator {
             Boolean cached = this.breakCache.get(key);
             if (cached != null) {
                 return cached;
+            }
+            if (this.failedBreakBlocks.contains(key)) {
+                this.breakCache.put(key, false);
+                return false;
             }
             BlockPos pos = new BlockPos(x, y, z);
             boolean ok = this.level.hasChunkAt(pos)

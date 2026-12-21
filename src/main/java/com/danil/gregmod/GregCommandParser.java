@@ -126,6 +126,10 @@ public class GregCommandParser {
 
     public static ParsedCommand parse(String rawText) {
         String text = normalize(rawText);
+        if (GregPolicy.advice(text)) return new ParsedCommand(Action.CHAT_QUESTION, 0);
+        if (GregPolicy.isThirdPersonStatement(text)) {
+            return new ParsedCommand(text.contains("?") ? Action.CHAT_QUESTION : Action.UNKNOWN, 0);
+        }
         String withoutName = stripGregName(text);
 
         // Очередь из 2 задач: сначала явные разделители («а потом», «потом», «затем», «и потом»)
@@ -355,10 +359,18 @@ public class GregCommandParser {
         }
 
         // 10. Добыча дерева (исключаем слово «деревня» и точечный снос досок)
-        if ((text.contains("дерев") && !text.contains("деревн"))
+        if (text.matches(".*(?U)\\bне +(?:сруби|руби|наруби|поруби|вырубай)\\b.*")) {
+            return new ParsedCommand(Action.CHAT_QUESTION, 0);
+        }
+        if (isLongQuestion && (text.contains("дерев") || text.contains("бревн") || GregPolicy.wood(text) != null)
+                && !shortClean.matches("^(сруби|наруби|руби|поруби) .*")) {
+            return new ParsedCommand(Action.CHAT_QUESTION, 0);
+        }
+        if ((GregPolicy.wood(text) != null && containsAny(text, "добудь", "принеси", "заготовь"))
+                || (text.contains("дерев") && !text.contains("деревн"))
                 || containsAny(text, "бревн", "бревен", "сруб", "поруб", "наруб", "лесоруб", "дров", "руби")) {
             int amount = extractAmount(text, 16);
-            return new ParsedCommand(Action.CHOP_WOOD, amount);
+            return new ParsedCommand(Action.CHOP_WOOD, amount, GregPolicy.wood(text), null);
         }
 
         // 10a. Рыбалка (ПЕРЕД HUNT_FOOD и MINE_ORE, чтобы «добудь рыбы» шло в рыбалку)
@@ -984,7 +996,7 @@ public class GregCommandParser {
         if (stackNumMatcher.find()) {
             try {
                 int stacks = Integer.parseInt(stackNumMatcher.group(1));
-                return clamp(stacks * 64);
+                return clamp(Math.min(stacks, 8) * 64);
             } catch (NumberFormatException ignored) {}
         }
 

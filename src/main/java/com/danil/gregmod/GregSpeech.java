@@ -8,6 +8,19 @@ import java.util.Random;
 
 public class GregSpeech {
 
+    public static String cannotRepeat(boolean empty) {
+        return empty ? "Пока нечего повторять. Дай мне порубить лес или порыбачить."
+                : "Погоди, я ещё занят. Закончу — тогда повторим.";
+    }
+    public static String noChop() { return "Понял, не рублю."; }
+    public static String noBirch() { return "Берёз рядом не нашёл. Дубы оставил в покое."; }
+    public static String noWood(String woodFilter) {
+        if ("birch".equals(woodFilter)) return noBirch();
+        if (woodFilter != null && !woodFilter.isBlank()) return "Нужной породы дерева рядом не нашёл. Остальные оставил в покое.";
+        return chopNoTrees();
+    }
+    public static String blockedTunnel() { return "Тут блок не ломается. Останавливаю проходку."; }
+
     private static final Random RANDOM = new Random();
     private static final int RECENT_HISTORY_LIMIT = 12;
     private static final Deque<String> RECENT_LINES = new ArrayDeque<>();

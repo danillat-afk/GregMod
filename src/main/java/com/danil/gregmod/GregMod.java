@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
 import net.minecraft.commands.Commands;
@@ -76,6 +77,10 @@ public class GregMod implements ModInitializer {
     public void onInitialize() {
         FabricDefaultAttributeRegistry.register(GREG, GregEntity.createAttributes());
         GregAiService.init();
+
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+                GregAiService.onPlayerDisconnect(handler.player.getUUID())
+        );
 
         PayloadTypeRegistry.playS2C().register(GregWandPayloads.WandStateS2C.TYPE, GregWandPayloads.WandStateS2C.CODEC);
         PayloadTypeRegistry.playC2S().register(GregWandPayloads.WandActionC2S.TYPE, GregWandPayloads.WandActionC2S.CODEC);
@@ -472,7 +477,25 @@ public class GregMod implements ModInitializer {
                 }
 
                 // 3. Чат = территория Грега: любое сообщение владельца обрабатывается без обязательного «грег»
-                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(raw);
+                GregCommandParser.ParsedCommand parsed;
+                if (GregPolicy.clean(raw).matches(".*(?U)\\bне +(?:сруби|руби|наруби|поруби|вырубай)\\b.*")) {
+                    if (greg.getMode() == GregEntity.Mode.CHOP_WOOD) {
+                        greg.clearQueuedTask();
+                        greg.setMode(GregEntity.Mode.STAY);
+                    }
+                    greg.chatToOwner(sender, GregSpeech.noChop());
+                    return;
+                }
+                if (GregPolicy.repeatTask(raw)) {
+                    parsed = greg.lastRoutine();
+                    if (parsed == null || greg.isAwaitingDeliveryChoice()
+                            || (greg.getMode() != GregEntity.Mode.FOLLOW && greg.getMode() != GregEntity.Mode.STAY)) {
+                        greg.chatToOwner(sender, GregSpeech.cannotRepeat(parsed == null));
+                        return;
+                    }
+                } else {
+                    parsed = GregCommandParser.parse(raw);
+                }
                 executeAction(sender, parsed, false, raw);
             });
         });
@@ -531,6 +554,10 @@ public class GregMod implements ModInitializer {
         if (greg == null) {
             player.displayClientMessage(Component.literal("Сначала призови Грега командой /greg summon"), false);
             return;
+        }
+
+        if (fromSlashCommand && cmd.isActionCommand()) {
+            GregAiService.markNewPlayerMessage(player.getUUID());
         }
 
         // Проверка микро-забастовки только для рабочих чат-команд (слэш-команды всегда работают)
@@ -620,7 +647,7 @@ public class GregMod implements ModInitializer {
                 }
             }
             case CHOP_WOOD -> {
-                greg.startChoppingWood(cmd.amount());
+                greg.startChoppingWood(cmd.amount(), cmd.textA());
                 boolean hasTool = !greg.getMainHandItem().isEmpty();
                 greg.openChatSession(400);
                 String risk = GregDialogueEngine.buildRiskForecast(greg, cmd.action());
@@ -832,6 +859,9 @@ public class GregMod implements ModInitializer {
         GregEntity greg = findGreg(player);
         if (greg == null || actionId == null) {
             openWandMenu(player);
+            return;
+        }
+        if (!GregEntity.playerHasWand(player)) {
             return;
         }
         switch (actionId) {

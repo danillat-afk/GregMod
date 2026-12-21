@@ -362,6 +362,15 @@ public class GregEntity extends PathfinderMob {
     // =========================================================================
     // ДОБЫЧА ДЕРЕВА (FallingTree + расчистка листвы + защита построек)
     // =========================================================================
+    private String woodFilter = null;
+    private GregCommandParser.ParsedCommand routine = null;
+    private long restUntil = 0L;
+    private BlockPos treeOrigin = null;
+    private BlockPos treeBest = null;
+    private int treeCursor = 0;
+    private int treeRange = 0;
+    public GregCommandParser.ParsedCommand lastRoutine() { return this.routine; }
+
     private int woodTargetAmount = 0;
     private int woodCollected = 0;
     private BlockPos currentLogPos = null;
@@ -1128,7 +1137,7 @@ public class GregEntity extends PathfinderMob {
                 chat(owner, GregSpeech.guard(tier));
             }
             case CHOP_WOOD -> {
-                startChoppingWood(cmd.amount());
+                startChoppingWood(cmd.amount(), cmd.textA());
                 boolean hasTool = !this.getMainHandItem().isEmpty();
                 chat(owner, GregSpeech.chopStart(cmd.amount(), hasTool, tier));
             }
@@ -1504,6 +1513,9 @@ public class GregEntity extends PathfinderMob {
     }
 
     public void setOwner(Player player) {
+        if (!player.getUUID().equals(this.ownerUuid)) {
+            this.routine = null;
+        }
         this.ownerUuid = player.getUUID();
     }
 
@@ -1795,6 +1807,13 @@ public class GregEntity extends PathfinderMob {
     }
 
     public void startChoppingWood(int amount) {
+        startChoppingWood(amount, null);
+    }
+
+    public void startChoppingWood(int amount, String wood) {
+        this.woodFilter = (wood == null || wood.isBlank()) ? null : wood;
+        this.routine = new GregCommandParser.ParsedCommand(
+                GregCommandParser.Action.CHOP_WOOD, amount, this.woodFilter, null);
         clearCurrentChopTarget();
         clearFishingState();
         clearHuntingState();
@@ -1834,6 +1853,7 @@ public class GregEntity extends PathfinderMob {
         this.fishActualFishCaught = 0;
         this.taskCollectedItems.clear();
         this.searchCooldown = 0;
+        this.routine = new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, amount);
         this.mode = Mode.FISH;
         this.setTarget(null);
         return true;
@@ -1916,6 +1936,9 @@ public class GregEntity extends PathfinderMob {
         this.currentLogPos = null;
         this.currentTreeLogs.clear();
         this.chopDuration = 0;
+        this.treeOrigin = null;
+        this.treeBest = null;
+        this.treeCursor = 0;
     }
 
     private void cleanupBlacklist() {
@@ -1923,7 +1946,7 @@ public class GregEntity extends PathfinderMob {
         this.unreachableBlocks.entrySet().removeIf(entry -> entry.getValue() <= now);
     }
 
-    private void blacklistBlock(BlockPos pos) {
+    void blacklistBlock(BlockPos pos) {
         long expireAt = this.level().getGameTime() + BLACKLIST_DURATION;
         this.unreachableBlocks.put(pos.immutable(), expireAt);
     }
@@ -2024,9 +2047,11 @@ public class GregEntity extends PathfinderMob {
         return true;
     }
 
-    void breakNavBlockWithDrops(ServerLevel sl, BlockPos pos, BlockState st, Player owner) {
+    boolean breakNavBlockWithDrops(ServerLevel sl, BlockPos pos, BlockState st, Player owner) {
         List<ItemStack> drops = Block.getDrops(st, sl, pos, sl.getBlockEntity(pos), this, this.getMainHandItem());
-        sl.destroyBlock(pos, false, this);
+        if (!sl.destroyBlock(pos, false, this)) {
+            return false;
+        }
         for (ItemStack d : drops) {
             if (d.isEmpty()) continue;
             ItemStack rem = this.inventory.addItem(d);
@@ -2036,6 +2061,7 @@ public class GregEntity extends PathfinderMob {
         }
         syncSafeFoodCount();
         damageMainHandTool(1, owner);
+        return true;
     }
 
     private NavStatus navigateTowardTarget(BlockPos targetPos, int reachAccuracy, double speed) {
@@ -2795,6 +2821,23 @@ public class GregEntity extends PathfinderMob {
         }
         this.wasInCombat = inCombat;
 
+        // Give auto-eating a chance after heavy damage. Never pause escape or combat.
+        boolean working = switch (this.mode) {
+            case CHOP_WOOD, FISH, MINE_ORE, BUILD, SMELT -> true;
+            default -> false;
+        };
+        long nowTick = this.level().getGameTime();
+        if (working && this.hurtTime > 0) {
+            this.restUntil = nowTick + 40;
+        }
+        if (GregPolicy.rest(working, inCombat, isOnFire() || isInLava() || isInWater(),
+                getHealth() <= getMaxHealth() * 0.30f, this.restUntil - nowTick)) {
+            clearBreakProgress();
+            resetNavigationState();
+            getNavigation().stop();
+            return;
+        }
+
         if (this.mode == Mode.CHOP_WOOD) {
             if (!inCombat) {
                 tickChopWood(owner);
@@ -3547,24 +3590,28 @@ public class GregEntity extends PathfinderMob {
             return;
         }
 
-        if (this.currentLogPos == null || !this.level().getBlockState(this.currentLogPos).is(BlockTags.LOGS)) {
-            clearCurrentChopTarget();
+        if (this.currentLogPos == null || !wantedLog(this.level().getBlockState(this.currentLogPos), this.woodFilter)) {
+            clearBreakProgress();
+            this.currentLogPos = null;
+            this.currentTreeLogs.clear();
+            this.chopDuration = 0;
             if (this.searchCooldown <= 0) {
                 BlockPos found = findNearestLog(52);
                 if (found == null) {
+                    if (this.treeOrigin != null) return;
                     if (this.woodCollected > 0) {
                         finishChopping(owner, GregSpeech.chopPartial(this.woodCollected));
                     } else if (this.failedTargetsInRow > 0) {
                         chat(owner, GregSpeech.chopBlocked());
                         this.mode = Mode.FOLLOW;
                     } else {
-                        chat(owner, GregSpeech.chopNoTrees());
+                        chat(owner, GregSpeech.noWood(this.woodFilter));
                         this.mode = Mode.FOLLOW;
                     }
                     return;
                 }
                 this.currentLogPos = found;
-                this.currentTreeLogs = collectTreeLogs(found, 64);
+                this.currentTreeLogs = collectTreeLogs(found, 64, this.woodFilter);
                 this.chopProgress = 0;
 
                 BlockState logState = this.level().getBlockState(found);
@@ -3639,7 +3686,7 @@ public class GregEntity extends PathfinderMob {
 
         if (this.level() instanceof ServerLevel serverLevel) {
             BlockState baseState = serverLevel.getBlockState(this.currentLogPos);
-            if (!baseState.is(BlockTags.LOGS)) {
+            if (!wantedLog(baseState, this.woodFilter)) {
                 clearCurrentChopTarget();
                 return;
             }
@@ -3660,10 +3707,10 @@ public class GregEntity extends PathfinderMob {
 
                 for (BlockPos logPos : this.currentTreeLogs) {
                     BlockState state = serverLevel.getBlockState(logPos);
-                    if (state.is(BlockTags.LOGS)) {
+                    if (wantedLog(state, this.woodFilter)) {
                         Item logItem = state.getBlock().asItem();
                         ItemStack logStack = new ItemStack(logItem, 1);
-                        serverLevel.destroyBlock(logPos, false, this);
+                        if (!serverLevel.destroyBlock(logPos, false, this)) continue;
                         this.taskCollectedItems.add(logItem);
                         ItemStack remainder = this.inventory.addItem(logStack);
                         if (!remainder.isEmpty()) {
@@ -3675,6 +3722,10 @@ public class GregEntity extends PathfinderMob {
                     }
                 }
 
+                if (logsBrokenThisTree == 0) {
+                    handleUnreachableTree(owner);
+                    return;
+                }
                 if (logsBrokenThisTree > 0) {
                     syncSafeFoodCount();
                     this.treesChoppedTotal++;
@@ -4748,7 +4799,10 @@ public class GregEntity extends PathfinderMob {
                 List<ItemStack> drops = Block.getDrops(
                         targetState, serverLevel, target, serverLevel.getBlockEntity(target), this, held
                 );
-                serverLevel.destroyBlock(target, false, this);
+                if (!serverLevel.destroyBlock(target, false, this)) {
+                    finishMining(owner, GregSpeech.blockedTunnel());
+                    return;
+                }
 
                 boolean inventoryFull = false;
                 for (ItemStack drop : drops) {
@@ -5070,7 +5124,13 @@ public class GregEntity extends PathfinderMob {
                         this,
                         held
                 );
-                serverLevel.destroyBlock(brokenPos, false, this);
+                if (!serverLevel.destroyBlock(brokenPos, false, this)) {
+                    this.mineUnreachable.add(brokenPos.immutable());
+                    this.currentOrePos = null;
+                    this.currentOreStandPos = null;
+                    this.mineProgress = 0;
+                    return;
+                }
 
                 boolean inventoryFull = false;
                 for (ItemStack drop : drops) {
@@ -6674,7 +6734,14 @@ public class GregEntity extends PathfinderMob {
         if (this.buildProgress >= this.buildDuration) {
             sl.destroyBlockProgress(this.getId(), pos, -1);
             List<ItemStack> drops = Block.getDrops(st, sl, pos, sl.getBlockEntity(pos), this, this.getMainHandItem());
-            sl.destroyBlock(pos, false, this);
+            if (!sl.destroyBlock(pos, false, this)) {
+                this.buildSkipped.add(pos.immutable());
+                this.currentBuildBlock = null;
+                this.buildProgress = 0;
+                this.activeBuildTask = null;
+                this.activeBuildStandPos = null;
+                return;
+            }
             boolean full = false;
             for (ItemStack d : drops) {
                 if (d.isEmpty()) continue;
@@ -6910,7 +6977,7 @@ public class GregEntity extends PathfinderMob {
                 return true;
             }
             case CHOP_WOOD -> {
-                startChoppingWood(next.amount());
+                startChoppingWood(next.amount(), next.textA());
                 boolean hasTool = !this.getMainHandItem().isEmpty();
                 chat(owner, GregSpeech.chopStart(next.amount(), hasTool, tier));
                 return true;
@@ -7098,7 +7165,28 @@ public class GregEntity extends PathfinderMob {
     // ПОИСК НАСТОЯЩИХ ДЕРЕВЬЕВ
     // =========================================================================
 
+    private boolean wantedLog(BlockState state, String wood) {
+        if (wood == null || wood.isBlank()) {
+            return state.is(BlockTags.LOGS);
+        }
+        return switch (wood) {
+            case "birch" -> state.is(Blocks.BIRCH_LOG);
+            case "oak" -> state.is(Blocks.OAK_LOG);
+            case "spruce" -> state.is(Blocks.SPRUCE_LOG);
+            case "jungle" -> state.is(Blocks.JUNGLE_LOG);
+            case "acacia" -> state.is(Blocks.ACACIA_LOG);
+            case "dark_oak" -> state.is(Blocks.DARK_OAK_LOG);
+            case "mangrove" -> state.is(Blocks.MANGROVE_LOG);
+            case "cherry" -> state.is(Blocks.CHERRY_LOG);
+            default -> state.is(BlockTags.LOGS);
+        };
+    }
+
     private List<BlockPos> collectTreeLogs(BlockPos startPos, int maxLogs) {
+        return collectTreeLogs(startPos, maxLogs, null);
+    }
+
+    private List<BlockPos> collectTreeLogs(BlockPos startPos, int maxLogs, String wood) {
         List<BlockPos> result = new ArrayList<>();
         Set<BlockPos> visited = new HashSet<>();
         Queue<BlockPos> queue = new ArrayDeque<>();
@@ -7108,7 +7196,7 @@ public class GregEntity extends PathfinderMob {
 
         while (!queue.isEmpty() && result.size() < maxLogs) {
             BlockPos pos = queue.poll();
-            if (!this.level().getBlockState(pos).is(BlockTags.LOGS)) {
+            if (!this.level().hasChunkAt(pos) || !wantedLog(this.level().getBlockState(pos), wood)) {
                 continue;
             }
             result.add(pos);
@@ -7118,7 +7206,8 @@ public class GregEntity extends PathfinderMob {
                     for (int dz = -1; dz <= 1; dz++) {
                         if (dx == 0 && dy == 0 && dz == 0) continue;
                         BlockPos next = pos.offset(dx, dy, dz);
-                        if (!visited.contains(next) && this.level().getBlockState(next).is(BlockTags.LOGS)) {
+                        if (!visited.contains(next) && this.level().hasChunkAt(next)
+                                && wantedLog(this.level().getBlockState(next), wood)) {
                             visited.add(next);
                             queue.add(next);
                         }
@@ -7139,7 +7228,7 @@ public class GregEntity extends PathfinderMob {
                     for (int dz = -1; dz <= 1; dz++) {
                         if (dx == 0 && dy == 0 && dz == 0) continue;
                         BlockPos neighbor = logPos.offset(dx, dy, dz);
-                        if (countedLeaves.contains(neighbor)) continue;
+                        if (!this.level().hasChunkAt(neighbor) || countedLeaves.contains(neighbor)) continue;
 
                         BlockState state = this.level().getBlockState(neighbor);
                         if (state.is(BlockTags.LEAVES)) {
@@ -7159,67 +7248,66 @@ public class GregEntity extends PathfinderMob {
         return false;
     }
 
+    // Scan nearby first, then extend the search without a 200k-cell single tick.
     private BlockPos findNearestLog(int radius) {
-        BlockPos origin = this.blockPosition();
-        BlockPos bestPos = null;
-        double bestDistSq = Double.MAX_VALUE;
-
-        int nearRadius = Math.min(radius, 12);
-        for (int dx = -nearRadius; dx <= nearRadius; dx++) {
-            for (int dz = -nearRadius; dz <= nearRadius; dz++) {
-                for (int dy = -4; dy <= 12; dy++) {
-                    BlockPos pos = origin.offset(dx, dy, dz);
-                    if (isBlacklisted(pos)) continue;
-                    if (this.level().getBlockState(pos).is(BlockTags.LOGS)) {
-                        BlockPos bottom = getTrunkBottom(pos);
-                        if (isBlacklisted(bottom)) continue;
-                        double d = bottom.distSqr(origin);
-                        if (d < bestDistSq) {
-                            List<BlockPos> candidateLogs = collectTreeLogs(bottom, 64);
-                            if (isNaturalTree(candidateLogs)) {
-                                bestDistSq = d;
-                                bestPos = bottom;
-                            } else {
-                                blacklistBlock(bottom);
-                            }
-                        }
-                    }
-                }
-            }
+        if (this.treeOrigin == null || this.treeOrigin.distSqr(this.blockPosition()) > 256) {
+            this.treeOrigin = this.blockPosition();
+            this.treeRange = Math.min(12, radius);
+            this.treeCursor = 0;
+            this.treeBest = null;
         }
-
-        if (bestPos == null) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    for (int dy = -6; dy <= 12; dy++) {
-                        BlockPos pos = origin.offset(dx, dy, dz);
-                        if (isBlacklisted(pos)) continue;
-                        if (this.level().getBlockState(pos).is(BlockTags.LOGS)) {
-                            BlockPos bottom = getTrunkBottom(pos);
-                            if (isBlacklisted(bottom)) continue;
-                            double d = bottom.distSqr(origin);
-                            if (d < bestDistSq) {
-                                List<BlockPos> candidateLogs = collectTreeLogs(bottom, 64);
-                                if (isNaturalTree(candidateLogs)) {
-                                    bestDistSq = d;
-                                    bestPos = bottom;
-                                } else {
-                                    blacklistBlock(bottom);
-                                }
-                            }
-                        }
-                    }
-                }
+        int width = 2 * this.treeRange + 1;
+        int end = width * width * 19;
+        Set<BlockPos> checkedBottoms = new HashSet<>();
+        for (int budget = 4096; budget > 0 && this.treeCursor < end; budget--) {
+            int index = this.treeCursor++;
+            int column = index / 19;
+            BlockPos pos = this.treeOrigin.offset(column % width - this.treeRange, index % 19 - 6, column / width - this.treeRange);
+            if (!this.level().hasChunkAt(pos) || isBlacklisted(pos)
+                    || !wantedLog(this.level().getBlockState(pos), this.woodFilter)) {
+                continue;
             }
+            BlockPos bottom = getTrunkBottom(pos);
+            if (!checkedBottoms.add(bottom) || isBlacklisted(bottom)
+                    || (this.treeBest != null && bottom.distSqr(this.treeOrigin) >= this.treeBest.distSqr(this.treeOrigin))) {
+                continue;
+            }
+            if (isNaturalTree(collectTreeLogs(bottom, 64, this.woodFilter))) {
+                this.treeBest = bottom;
+            } else {
+                blacklistBlock(bottom);
+            }
+            budget -= 1024;
         }
-
-        return bestPos;
+        if (this.treeCursor < end) return null;
+        if (this.treeBest != null && this.level().hasChunkAt(this.treeBest)
+                && wantedLog(this.level().getBlockState(this.treeBest), this.woodFilter)
+                && isNaturalTree(collectTreeLogs(this.treeBest, 64, this.woodFilter))) {
+            BlockPos found = this.treeBest;
+            this.treeOrigin = null;
+            this.treeBest = null;
+            this.treeCursor = 0;
+            return found;
+        }
+        this.treeBest = null;
+        if (this.treeRange < radius) {
+            this.treeRange = radius;
+            this.treeCursor = 0;
+        } else {
+            this.treeOrigin = null;
+        }
+        return null;
     }
 
     private BlockPos getTrunkBottom(BlockPos logPos) {
         BlockPos bottom = logPos;
-        while (this.level().getBlockState(bottom.below()).is(BlockTags.LOGS)) {
-            bottom = bottom.below();
+        int minY = this.level().getMinBuildHeight();
+        for (int steps = 0; steps < 64 && bottom.getY() > minY; steps++) {
+            BlockPos below = bottom.below();
+            if (!this.level().hasChunkAt(below) || !wantedLog(this.level().getBlockState(below), this.woodFilter)) {
+                break;
+            }
+            bottom = below;
         }
         return bottom;
     }
@@ -7269,6 +7357,16 @@ public class GregEntity extends PathfinderMob {
     @Override
     public void addAdditionalSaveData(CompoundTag tag) {
         super.addAdditionalSaveData(tag);
+        if (this.routine != null) {
+            tag.putString("GregRoutine", this.routine.action().name());
+            tag.putInt("GregRoutineCount", this.routine.amount());
+            if (this.routine.textA() != null && !this.routine.textA().isBlank()) {
+                tag.putString("GregRoutineWood", this.routine.textA());
+                if ("birch".equals(this.routine.textA())) {
+                    tag.putBoolean("GregRoutineBirch", true);
+                }
+            }
+        }
         if (this.ownerUuid != null) {
             tag.putUUID("OwnerUUID", this.ownerUuid);
         }
@@ -7327,6 +7425,16 @@ public class GregEntity extends PathfinderMob {
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
+        int amountSaved = Math.max(1, Math.min(512, tag.getInt("GregRoutineCount")));
+        String savedWood = tag.contains("GregRoutineWood")
+                ? tag.getString("GregRoutineWood")
+                : (tag.getBoolean("GregRoutineBirch") ? "birch" : null);
+        this.routine = switch (tag.getString("GregRoutine")) {
+            case "FISH" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.FISH, amountSaved);
+            case "CHOP_WOOD" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.CHOP_WOOD,
+                    amountSaved, (savedWood == null || savedWood.isBlank()) ? null : savedWood, null);
+            default -> null;
+        };
         if (tag.hasUUID("OwnerUUID")) {
             this.ownerUuid = tag.getUUID("OwnerUUID");
         }

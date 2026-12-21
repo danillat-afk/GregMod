@@ -34,7 +34,6 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -61,7 +60,8 @@ public final class GregAiService {
             .build();
 
     private static final ConcurrentHashMap<UUID, Long> LAST_REQUEST_AT_MS = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<UUID, AtomicLong> CHAT_GENERATION = new ConcurrentHashMap<>();
+    private static final GregPolicy.GenerationTracker GENERATIONS = new GregPolicy.GenerationTracker();
+    private static final ConcurrentHashMap<UUID, GregPolicy.Budget> BUDGETS = new ConcurrentHashMap<>();
     private static final Set<UUID> IN_FLIGHT = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<UUID, Deque<ChatTurn>> HISTORIES = new ConcurrentHashMap<>();
 
@@ -76,20 +76,28 @@ public final class GregAiService {
     private static final class Config {
         boolean aiEnabled = true;
         String apiKey = "";
+        int maxRequestsPerMinute = 6;
         int cooldownSeconds = 2;
         int timeoutSeconds = 8;
     }
 
     public static long markNewPlayerMessage(UUID playerId) {
-        if (playerId == null) {
-            return 0L;
-        }
-        return CHAT_GENERATION.computeIfAbsent(playerId, id -> new AtomicLong(0L)).incrementAndGet();
+        return GENERATIONS.next(playerId);
     }
 
     private static long currentGeneration(UUID playerId) {
-        AtomicLong gen = CHAT_GENERATION.get(playerId);
-        return gen == null ? 0L : gen.get();
+        return GENERATIONS.current(playerId);
+    }
+
+    public static void onPlayerDisconnect(UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        GENERATIONS.clear(playerId);
+        LAST_REQUEST_AT_MS.remove(playerId);
+        BUDGETS.remove(playerId);
+        HISTORIES.remove(playerId);
+        IN_FLIGHT.remove(playerId);
     }
 
     private GregAiService() {}
@@ -144,6 +152,7 @@ public final class GregAiService {
             Config parsed = GSON.fromJson(raw, Config.class);
             if (parsed != null) {
                 cfg.aiEnabled = parsed.aiEnabled;
+                cfg.maxRequestsPerMinute = clamp(parsed.maxRequestsPerMinute, 0, 60);
                 cfg.apiKey = parsed.apiKey == null ? "" : parsed.apiKey.trim();
                 cfg.cooldownSeconds = clamp(parsed.cooldownSeconds, 1, 30);
                 cfg.timeoutSeconds = clamp(parsed.timeoutSeconds, 3, 20);
@@ -205,7 +214,7 @@ public final class GregAiService {
             return false;
         }
         String trimmedMessage = rawPlayerMessage.trim();
-        if (trimmedMessage.isEmpty() || !isWorthAiCall(trimmedMessage)) {
+        if (trimmedMessage.isEmpty() || !isWorthAiCall(trimmedMessage) || !GregPolicy.needsCloud(trimmedMessage)) {
             return false;
         }
         String apiKey = getActiveApiKey();
@@ -232,70 +241,91 @@ public final class GregAiService {
         if (!IN_FLIGHT.add(playerId)) {
             return false;
         }
+        if (!BUDGETS.computeIfAbsent(playerId, id -> new GregPolicy.Budget())
+                .take(trimmedMessage, now, config.maxRequestsPerMinute)) {
+            IN_FLIGHT.remove(playerId);
+            return false;
+        }
         LAST_REQUEST_AT_MS.put(playerId, now);
-        final long expectedGen = currentGeneration(playerId);
+        try {
+            final long expectedGen = currentGeneration(playerId);
 
-        // Весь игровой контекст собираем строго синхронно на потоке сервера
-        String contextLine = buildContextSummary(greg, player, eventHint);
-        String userPrompt = contextLine + "\nИгрок: " + trimmedMessage;
-        String payload = buildRequestJson(playerId, userPrompt, now);
+            // Весь игровой контекст собираем строго синхронно на потоке сервера
+            String contextLine = buildContextSummary(greg, player, eventHint);
+            String userPrompt = contextLine
+                    + (GregPolicy.advice(trimmedMessage) ? " Только совет, без ACT." : "")
+                    + "\nИгрок: " + trimmedMessage;
+            String payload = buildRequestJson(playerId, userPrompt, now);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(ENDPOINT_URL))
-                .timeout(Duration.ofSeconds(config.timeoutSeconds))
-                .header("Content-Type", "application/json; charset=utf-8")
-                .header("x-goog-api-key", apiKey)
-                .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
-                .build();
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(ENDPOINT_URL))
+                    .timeout(Duration.ofSeconds(config.timeoutSeconds))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("x-goog-api-key", apiKey)
+                    .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
+                    .build();
 
-        HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-                .whenComplete((response, error) -> {
-                    IN_FLIGHT.remove(playerId);
-                    ParsedAiReply parsedReply = null;
-                    boolean succeeded = false;
-
-                    if (error != null) {
-                        LOGGER.warn("Ошибка запроса к Gemini AI: {}. Используем оффлайн-фразу.",
-                                shortErrorMessage(error));
-                    } else if (response.statusCode() == 429) {
-                        rateLimitedUntilMs = System.currentTimeMillis() + RATE_LIMIT_BACKOFF_MS;
-                        LOGGER.warn("Gemini AI вернул 429 (лимит запросов). Пауза 30 сек, используем оффлайн-фразу.");
-                    } else if (response.statusCode() != 200) {
-                        LOGGER.warn("Gemini AI вернул HTTP {}. Используем оффлайн-фразу.", response.statusCode());
-                    } else {
-                        parsedReply = extractParsedReply(response.body());
-                        if (parsedReply != null && (parsedReply.actionTag() != null || !parsedReply.text().isEmpty())) {
-                            succeeded = true;
-                        }
-                    }
-
-                    final boolean ok = succeeded;
-                    final String actionTag = ok ? parsedReply.actionTag() : null;
-                    final String modelText = ok ? parsedReply.text() : null;
-
-                    server.execute(() -> {
-                        if (currentGeneration(playerId) != expectedGen) {
-                            return;
-                        }
-                        ServerPlayer onlinePlayer = server.getPlayerList().getPlayer(playerId);
-                        if (onlinePlayer == null || !onlinePlayer.isAlive() || !greg.isAlive()) {
-                            return;
-                        }
-                        if (!ok) {
-                            greg.chatToOwner(onlinePlayer, fallbackReply);
-                            return;
-                        }
-                        boolean printedAiText = applyAiActionAndReply(
-                                greg, onlinePlayer, actionTag, modelText, fallbackReply, trimmedMessage
+            HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                    .whenComplete((response, error) -> {
+                        IN_FLIGHT.remove(playerId);
+                        ParsedAiReply parsedReply = null;
+                        boolean succeeded = false;
+                        int statusCode = response == null ? -1 : response.statusCode();
+                        GregPolicy.HttpOutcome outcome = GregPolicy.classifyHttp(
+                                statusCode, error, System.currentTimeMillis(), RATE_LIMIT_BACKOFF_MS
                         );
-                        if (printedAiText && modelText != null && !modelText.isEmpty()) {
-                            recordTurn(playerId, trimmedMessage, modelText, System.currentTimeMillis());
-                        }
-                        greg.openChatSession(400);
-                    });
-                });
 
-        return true;
+                        if (outcome.action() == GregPolicy.HttpAction.RATE_LIMITED) {
+                            rateLimitedUntilMs = outcome.backoffUntilMs();
+                            LOGGER.warn("Gemini AI вернул 429 (лимит запросов). Пауза 30 сек, используем оффлайн-фразу.");
+                        } else if (outcome.action() == GregPolicy.HttpAction.FALLBACK) {
+                            if (error != null) {
+                                LOGGER.warn("Ошибка запроса к Gemini AI: {}. Используем оффлайн-фразу.",
+                                        shortErrorMessage(error));
+                            } else {
+                                LOGGER.warn("Gemini AI вернул HTTP {}. Используем оффлайн-фразу.", statusCode);
+                            }
+                        } else {
+                            parsedReply = extractParsedReply(response.body());
+                            if (parsedReply != null && (parsedReply.actionTag() != null || !parsedReply.text().isEmpty())) {
+                                succeeded = true;
+                            }
+                        }
+
+                        final boolean ok = succeeded;
+                        final String actionTag = ok ? parsedReply.actionTag() : null;
+                        final String modelText = ok ? parsedReply.text() : null;
+
+                        server.execute(() -> {
+                            if (currentGeneration(playerId) != expectedGen) {
+                                return;
+                            }
+                            ServerPlayer onlinePlayer = server.getPlayerList().getPlayer(playerId);
+                            if (onlinePlayer == null || !onlinePlayer.isAlive() || !greg.isAlive()
+                                    || !playerId.equals(greg.getOwnerUuid()) || greg.level() != onlinePlayer.level()
+                                    || onlinePlayer != player) {
+                                return;
+                            }
+                            if (!ok) {
+                                greg.chatToOwner(onlinePlayer, fallbackReply);
+                                return;
+                            }
+                            boolean printedAiText = applyAiActionAndReply(
+                                    greg, onlinePlayer, actionTag, modelText, fallbackReply, trimmedMessage
+                            );
+                            if (printedAiText && modelText != null && !modelText.isEmpty()) {
+                                recordTurn(playerId, trimmedMessage, modelText, System.currentTimeMillis());
+                            }
+                            greg.openChatSession(400);
+                        });
+                    });
+
+            return true;
+        } catch (RuntimeException failure) {
+            IN_FLIGHT.remove(playerId);
+            LOGGER.warn("Gemini request setup failed ({})", failure.getClass().getSimpleName());
+            return false;
+        }
     }
 
     /**
@@ -312,7 +342,7 @@ public final class GregAiService {
     ) {
         boolean hasAiText = aiText != null && !aiText.isBlank();
         String textOrFallback = hasAiText ? aiText : fallbackReply;
-        if (actionTag == null || actionTag.isBlank()) {
+        if (GregPolicy.advice(rawPlayerMessage) || actionTag == null || actionTag.isBlank()) {
             greg.chatToOwner(player, textOrFallback);
             return hasAiText;
         }
@@ -369,12 +399,13 @@ public final class GregAiService {
             }
             case "CHOP_WOOD" -> {
                 int amount = GregCommandParser.extractAmount(rawPlayerMessage, 16);
-                GregCommandParser.ParsedCommand bargainCmd = new GregCommandParser.ParsedCommand(GregCommandParser.Action.CHOP_WOOD, amount);
+                GregCommandParser.ParsedCommand bargainCmd = new GregCommandParser.ParsedCommand(
+                        GregCommandParser.Action.CHOP_WOOD, amount, GregPolicy.wood(rawPlayerMessage), null);
                 if (GregDialogueEngine.tryStartBargain(greg, player, bargainCmd)) {
                     return false;
                 }
                 greg.clearQueuedTask();
-                greg.startChoppingWood(amount);
+                greg.startChoppingWood(amount, bargainCmd.textA());
                 greg.chatToOwner(player, hasAiText
                         ? aiText
                         : GregSpeech.chopStart(amount, !greg.getMainHandItem().isEmpty(), tier));
@@ -593,7 +624,7 @@ public final class GregAiService {
         genConfig.addProperty("maxOutputTokens", 180);
         root.add("generationConfig", genConfig);
 
-        return GSON.toJson(root);
+        return root.toString();
     }
 
     private static JsonObject makeContent(String role, String text) {
@@ -714,6 +745,12 @@ public final class GregAiService {
             JsonArray parts = content.getAsJsonArray("parts");
             if (parts == null || parts.isEmpty()) {
                 return null;
+            }
+            if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
+                JsonElement tokens = root.getAsJsonObject("usageMetadata").get("totalTokenCount");
+                if (tokens != null && tokens.isJsonPrimitive() && tokens.getAsJsonPrimitive().isNumber()) {
+                    LOGGER.info("Gemini totalTokenCount={}", tokens.getAsInt());
+                }
             }
             StringBuilder sb = new StringBuilder();
             for (JsonElement el : parts) {

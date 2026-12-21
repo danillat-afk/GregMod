@@ -387,7 +387,7 @@ public class GregDialogueEngine {
                 && cmd.action() != GregCommandParser.Action.CHAT_RPS_START
                 && cmd.action() != GregCommandParser.Action.CHAT_COIN_FLIP;
         if (checkRepeat) {
-            String key = cmd.action().name() + (cmd.textA() != null ? ":" + cmd.textA() : "");
+            String key = GregPolicy.repeatKey(cmd, rawText);
             int rep = greg.trackChatRepeat(key);
             if (rep >= 5) {
                 greg.adjustMood(-5);
