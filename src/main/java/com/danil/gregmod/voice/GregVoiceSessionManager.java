@@ -3,6 +3,8 @@ package com.danil.gregmod.voice;
 import com.danil.gregmod.GregAiService;
 import com.danil.gregmod.GregEntity;
 import com.danil.gregmod.GregMod;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.audiochannel.AudioPlayer;
@@ -17,7 +19,11 @@ import org.slf4j.LoggerFactory;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -143,7 +149,8 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
         // Safe on main server thread: bind/update 3D EntityAudioChannel and snapshot world context.
         ensureEntityChannel(s, greg, player.serverLevel().dimension(), cfg.radiusBlocks());
-        String contextSnapshot = GregAiService.buildContextSummaryForVoice(greg, player);
+        Map<String, String> contextFields = GregAiService.buildContextFieldsForVoice(greg, player);
+        String contextSnapshot = GregAiService.formatContextFields(contextFields);
 
         // Instant barge-in: pressing PTT immediately cuts off Greg's current voice output.
         interruptPlayback(s);
@@ -151,6 +158,18 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         s.pttHeld = true;
         s.canTalkNow = true;
         s.lastActivityMs = now;
+
+        // Live delta-context update before user audio if session is already ready (0 tokens if nothing changed!)
+        GregLiveClient activeClient = s.liveClient;
+        if (activeClient != null && activeClient.isSetupComplete()) {
+            String delta = computeAndRecordContextDelta(s, contextFields, now);
+            if (!delta.isEmpty()) {
+                audioWorker.execute(() -> activeClient.sendSilentContext("[ОБНОВЛЕНИЕ] " + delta));
+            }
+        } else {
+            s.lastContextFields = new LinkedHashMap<>(contextFields);
+            s.lastDeltaSentMs = now;
+        }
 
         audioWorker.execute(() -> ensureLiveClientConnected(s, apiKey, cfg, contextSnapshot));
     }
@@ -206,11 +225,8 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         boolean hasResume = s != null && s.resumptionHandle != null
                 && (System.currentTimeMillis() - s.resumptionSavedAtMs) < RESUMPTION_HANDLE_TTL_MS;
 
-        int pct = getApproxRemainingLimitPercent();
-        String pctStr = pct < 0 ? "—" : (pct + "%");
-
         return String.format(Locale.ROOT,
-                "Голос: %s | SVC: ок | Модель: %s | Голос: %s | Радиус: %dб | Субтитры: %s | Ключ: %s | Сессия: %s | Resume: %s | Лимит(~): %s | Ходов: %d | Токены: посл=%d сессия=%d всего=%d",
+                "Голос: %s | SVC: ок | Модель: %s | Голос: %s | Радиус: %dб | Субтитры: %s | Ключ: %s | Сессия: %s | Resume: %s | Ходов: %d | Токены: посл=%d сессия=%d всего=%d",
                 (cfg.enabled() && playerOn) ? "вкл" : "выкл",
                 cfg.model().replace("models/", ""),
                 cfg.voiceName(),
@@ -219,7 +235,6 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                 hasKey ? "есть" : "нет",
                 connected ? "онлайн" : "ожидание",
                 hasResume ? "да" : "нет",
-                pctStr,
                 turns,
                 lastTotal,
                 sessionTok,
@@ -233,6 +248,98 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                 System.currentTimeMillis(),
                 GregAiService.getVoiceConfig().inputTpmLimit()
         );
+    }
+
+    @Override
+    public boolean isVoiceInteractionActive(UUID playerId) {
+        if (playerId == null) {
+            return false;
+        }
+        PlayerSession s = sessions.get(playerId);
+        if (s == null || s.closed) {
+            return false;
+        }
+        if (s.pttHeld) {
+            return true;
+        }
+        if (s.playbackBuffer.hasPendingData()) {
+            return true;
+        }
+        AudioPlayer ap = s.audioPlayer;
+        if (ap != null && !ap.isStopped()) {
+            return true;
+        }
+        return (System.currentTimeMillis() - s.lastVoiceOutputMs) < 700L;
+    }
+
+    @Override
+    public boolean isVoiceSessionOpen(UUID playerId) {
+        if (playerId == null) {
+            return false;
+        }
+        PlayerSession s = sessions.get(playerId);
+        if (s == null || s.closed) {
+            return false;
+        }
+        GregLiveClient c = s.liveClient;
+        if (c != null && c.isOpen()) {
+            return true;
+        }
+        return isVoiceInteractionActive(playerId);
+    }
+
+    @Override
+    public boolean trySpeakInitiative(UUID playerId, String eventText) {
+        if (playerId == null || eventText == null || eventText.isBlank()) {
+            return false;
+        }
+        PlayerSession s = sessions.get(playerId);
+        if (s == null || s.closed || !s.voiceEnabled || s.pttHeld) {
+            return false;
+        }
+        GregLiveClient c = s.liveClient;
+        if (c == null || !c.isSetupComplete()) {
+            return false;
+        }
+        if (isVoiceInteractionActive(playerId)) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (now - s.lastInitiativeMs < 10_000L) {
+            return false;
+        }
+        s.lastInitiativeMs = now;
+        s.lastActivityMs = now;
+        s.lastVoiceOutputMs = now;
+        String prompt = "[СОБЫТИЕ] " + eventText.trim() + " Коротко озвучь это игроку голосом (1 живая фраза).";
+        try {
+            audioWorker.execute(() -> c.sendInitiativeTurn(prompt));
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String computeAndRecordContextDelta(PlayerSession s, Map<String, String> fresh, long nowMs) {
+        if (nowMs - s.lastDeltaSentMs < 2_000L) {
+            return "";
+        }
+        Map<String, String> prev = s.lastContextFields;
+        StringBuilder sb = new StringBuilder();
+        for (var e : fresh.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue() == null ? "" : e.getValue();
+            String old = prev.getOrDefault(k, "");
+            if (!v.equals(old)) {
+                if (!sb.isEmpty()) sb.append(" ");
+                sb.append(k).append(":").append(v.isEmpty() ? "нет" : v);
+            }
+        }
+        s.lastContextFields = new LinkedHashMap<>(fresh);
+        if (!sb.isEmpty()) {
+            s.lastDeltaSentMs = nowMs;
+        }
+        return sb.toString();
     }
 
     private void ensureEntityChannel(PlayerSession s, GregEntity greg, ResourceKey<Level> dimension, int radiusBlocks) {
@@ -300,8 +407,10 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onAudio48k(short[] samples48k) {
-                            s.lastActivityMs = System.currentTimeMillis();
-                            s.playbackBuffer.offer(samples48k);
+                            long nowMs = System.currentTimeMillis();
+                            s.lastActivityMs = nowMs;
+                            s.lastVoiceOutputMs = nowMs;
+                            s.playbackBuffer.offerStream(samples48k, nowMs);
                             ensureAudioPlayerRunning(s);
                         }
 
@@ -313,9 +422,11 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onTurnComplete(String outputTranscript) {
-                            s.lastActivityMs = System.currentTimeMillis();
+                            long nowMs = System.currentTimeMillis();
+                            s.lastActivityMs = nowMs;
+                            s.lastVoiceOutputMs = nowMs;
                             s.turnsCount.incrementAndGet();
-                            s.playbackBuffer.flush();
+                            s.playbackBuffer.markStreamEnd();
                             if (s.playbackBuffer.hasPendingData()) {
                                 ensureAudioPlayerRunning(s);
                             }
@@ -326,7 +437,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                                     srv.execute(() -> {
                                         ServerPlayer p = srv.getPlayerList().getPlayer(s.playerId);
                                         if (p != null) {
-                                            GregMod.sayVoice(p, outputTranscript);
+                                            GregMod.sayVoiceSubtitle(p, outputTranscript);
                                         }
                                     });
                                 }
@@ -335,7 +446,9 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onToolCall(GregLiveClient.ToolCallRequest call) {
-                            s.lastActivityMs = System.currentTimeMillis();
+                            long nowMs = System.currentTimeMillis();
+                            s.lastActivityMs = nowMs;
+                            s.playbackBuffer.touchStream(nowMs);
                             GregLiveClient c = holder[0];
                             if (c == null) {
                                 return;
@@ -356,6 +469,10 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                             String oreType = readJsonString(args, "ore_type", null);
                             String mineStyle = readJsonString(args, "mine_style", null);
                             String cropType = readJsonString(args, "crop_type", null);
+                            String itemName = readJsonString(args, "item_name", null);
+                            String chestCategory = readJsonString(args, "chest_category", null);
+                            String waypointName = readJsonString(args, "waypoint_name", null);
+                            List<GregMod.VoiceStep> nextSteps = readNextSteps(args);
 
                             srv.execute(() -> {
                                 ServerPlayer p = srv.getPlayerList().getPlayer(s.playerId);
@@ -367,11 +484,35 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                                     c.sendToolResponse(call.id(), call.name(), false, "Голосовой режим отключён.");
                                     return;
                                 }
+                                s.playbackBuffer.touchStream(System.currentTimeMillis());
+
+                                if ("LOOK_SCREEN".equalsIgnoreCase(action)) {
+                                    GregMod.requestPlayerVisionFrameAsync(p).whenCompleteAsync((vr, err) -> {
+                                        s.playbackBuffer.touchStream(System.currentTimeMillis());
+                                        if (err != null || vr == null || !vr.ok() || vr.jpegBytes() == null || vr.jpegBytes().length == 0) {
+                                            String reason = (vr != null && vr.errorText() != null && !vr.errorText().isBlank())
+                                                    ? vr.errorText()
+                                                    : "Не удалось получить снимок экрана игрока.";
+                                            LOGGER.info("Voice LOOK_SCREEN {} -> failed: {}", call.id(), reason);
+                                            c.sendToolResponse(call.id(), call.name(), false, reason);
+                                            return;
+                                        }
+                                        byte[] jpeg = vr.jpegBytes();
+                                        LOGGER.info("Voice LOOK_SCREEN {} -> sending single JPEG ({} bytes)", call.id(), jpeg.length);
+                                        c.sendVideoFrameJpeg(jpeg);
+                                        c.sendToolResponse(call.id(), call.name(), true,
+                                                "Снимок экрана игрока передан (" + Math.max(1, jpeg.length / 1024)
+                                                        + " КБ). Опиши и живо прокомментируй то, что ты реально видишь на картинке!");
+                                    }, audioWorker);
+                                    return;
+                                }
+
                                 GregMod.VoiceCommandResult res = GregMod.executeVoiceToolAction(
-                                        p, action, amount, woodType, oreType, mineStyle, cropType
+                                        p, action, amount, woodType, oreType, mineStyle, cropType, itemName, chestCategory, waypointName, nextSteps
                                 );
-                                LOGGER.info("Voice toolCall {} (action={}, amount={}, wood={}, ore={}, style={}, crop={}) -> ok={} {}",
-                                        call.id(), action, amount, woodType, oreType, mineStyle, cropType, res.ok(), res.resultText());
+                                LOGGER.info("Voice toolCall {} (action={}, amount={}, wood={}, ore={}, style={}, crop={}, item={}, chest={}, wp={}, next={}) -> ok={} {}",
+                                        call.id(), action, amount, woodType, oreType, mineStyle, cropType, itemName, chestCategory, waypointName, nextSteps.size(), res.ok(), res.resultText());
+                                s.playbackBuffer.touchStream(System.currentTimeMillis());
                                 c.sendToolResponse(call.id(), call.name(), res.ok(), res.resultText());
                             });
                         }
@@ -416,6 +557,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onClosed(int statusCode, String reason) {
+                            s.playbackBuffer.markStreamEnd();
                             if (s.liveClient == holder[0]) {
                                 s.liveClient = null;
                             }
@@ -432,6 +574,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onError(String message) {
+                            s.playbackBuffer.markStreamEnd();
                             if (s.liveClient == holder[0]) {
                                 s.liveClient = null;
                             }
@@ -492,7 +635,22 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
             if (s.audioPlayer != null && !s.audioPlayer.isStopped()) {
                 return;
             }
-            AudioPlayer player = api.createAudioPlayer(ch, api.createEncoder(), s.playbackBuffer::pollFrame);
+            AudioPlayer player = api.createAudioPlayer(ch, api.createEncoder(),
+                    () -> s.playbackBuffer.pollFrameStreaming(System.currentTimeMillis()));
+            player.setOnStopped(() -> {
+                synchronized (s.playbackLock) {
+                    if (s.audioPlayer == player) {
+                        s.audioPlayer = null;
+                    }
+                }
+                if (!s.closed && s.playbackBuffer.hasPendingData()) {
+                    try {
+                        audioWorker.execute(() -> ensureAudioPlayerRunning(s));
+                    } catch (Exception ignored) {
+                        // Worker shutting down.
+                    }
+                }
+            });
             s.audioPlayer = player;
             player.startPlaying();
         }
@@ -501,6 +659,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
     private void interruptPlayback(PlayerSession s) {
         synchronized (s.playbackLock) {
             s.playbackBuffer.clear();
+            s.lastVoiceOutputMs = 0L;
             AudioPlayer ap = s.audioPlayer;
             s.audioPlayer = null;
             if (ap != null) {
@@ -589,6 +748,34 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         }
     }
 
+    private static List<GregMod.VoiceStep> readNextSteps(JsonObject args) {
+        if (args == null || !args.has("next_steps") || !args.get("next_steps").isJsonArray()) {
+            return List.of();
+        }
+        JsonArray arr = args.getAsJsonArray("next_steps");
+        List<GregMod.VoiceStep> out = new ArrayList<>();
+        int max = Math.min(5, arr.size());
+        for (int i = 0; i < max; i++) {
+            JsonElement el = arr.get(i);
+            if (!el.isJsonObject()) continue;
+            JsonObject o = el.getAsJsonObject();
+            String act = readJsonString(o, "action", "");
+            if (act == null || act.isBlank()) continue;
+            out.add(new GregMod.VoiceStep(
+                    act,
+                    readJsonInt(o, "amount", 0),
+                    readJsonString(o, "wood_type", null),
+                    readJsonString(o, "ore_type", null),
+                    readJsonString(o, "mine_style", null),
+                    readJsonString(o, "crop_type", null),
+                    readJsonString(o, "item_name", null),
+                    readJsonString(o, "chest_category", null),
+                    readJsonString(o, "waypoint_name", null)
+            ));
+        }
+        return out;
+    }
+
     private static final class PlayerSession {
         final UUID playerId;
         final Object lifecycleLock = new Object();
@@ -608,8 +795,12 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         volatile boolean pttHeld = false;
         volatile boolean canTalkNow = false;
         volatile long lastActivityMs = System.currentTimeMillis();
+        volatile long lastVoiceOutputMs = 0L;
         volatile long backoffUntilMs = 0L;
         volatile long lastNoticeMs = 0L;
+        volatile long lastInitiativeMs = 0L;
+        volatile long lastDeltaSentMs = 0L;
+        volatile Map<String, String> lastContextFields = new LinkedHashMap<>();
 
         volatile String resumptionHandle;
         volatile long resumptionSavedAtMs = 0L;

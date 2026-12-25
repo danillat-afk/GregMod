@@ -19,6 +19,14 @@ public class GregCommandParser {
         HUNT_FOOD,
         MINE_ORE,
         FARM,
+        GIVE_ITEM,
+        DROP_ITEM,
+        EQUIP_ITEM,
+        UNEQUIP_ITEM,
+        BOARD_BOAT,
+        LEAVE_BOAT,
+        CRAFT_BREAD,
+        BIND_CHEST_CATEGORY,
         GIVE_WAND,
         SMELT,
         BUILD_AREA,
@@ -44,6 +52,22 @@ public class GregCommandParser {
         CHAT_COIN_FLIP,
         CHAT_RPS_START,
         CHAT_MEMORY_PLACES,
+        INSPECT_HAND,
+        INSPECT_LOOKED,
+        INSPECT_TRADES,
+        READ_TEXT,
+        SET_REMINDER,
+        COLLECT_DROPS,
+        SAVE_WAYPOINT,
+        GO_WAYPOINT,
+        LIST_WAYPOINTS,
+        REMEMBER_FACT,
+        LIST_MEMORY,
+        FORGET_FACT,
+        CHECK_BASE,
+        LOOK_SCREEN,
+        CHECK_INVENTORY,
+        PLAYER_DOSSIER,
         PRONOUN_GO_THERE,
         PRONOUN_ATTACK,
         PRONOUN_PICKUP,
@@ -98,7 +122,10 @@ public class GregCommandParser {
         public boolean isActionCommand() {
             return switch (action) {
                 case TELEPORT, FOLLOW, STAY, GUARD, SET_HOME, GO_HOME,
-                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, FARM, GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
+                     CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, FARM,
+                     GIVE_ITEM, DROP_ITEM, EQUIP_ITEM, UNEQUIP_ITEM, BOARD_BOAT, LEAVE_BOAT, CRAFT_BREAD, BIND_CHEST_CATEGORY,
+                     SAVE_WAYPOINT, GO_WAYPOINT, REMEMBER_FACT, FORGET_FACT, LOOK_SCREEN, SET_REMINDER, COLLECT_DROPS,
+                     GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
                      TORCHES_ON, TORCHES_OFF, PLACE_TORCH,
                      DELIVERY_CHEST, DELIVERY_OWNER, DELIVERY_KEEP, DELIVERY_ASK,
                      PRONOUN_GO_THERE, PRONOUN_ATTACK, PRONOUN_PICKUP -> true;
@@ -133,18 +160,10 @@ public class GregCommandParser {
         }
         String withoutName = stripGregName(text);
 
-        // Очередь из 2 задач: сначала явные разделители («а потом», «потом», «затем», «и потом»)
-        for (String sep : QUEUE_SEPARATORS) {
-            int idx = withoutName.indexOf(sep);
-            if (idx > 0) {
-                String part1 = withoutName.substring(0, idx).trim();
-                String part2 = withoutName.substring(idx + sep.length()).trim();
-                ParsedCommand first = parseSingle(part1);
-                ParsedCommand second = parseSingle(part2);
-                if (first.isActionCommand() && second.isActionCommand()) {
-                    return new ParsedCommand(first.action(), first.amount(), first.textA(), first.textB(), second);
-                }
-            }
+        // Многошаговая цепочка задач (до 6 шагов: «а потом», «и потом», «потом», «затем»)
+        ParsedCommand chained = parseActionChain(withoutName, 0);
+        if (chained != null && chained.queuedCommand() != null) {
+            return chained;
         }
 
         // Компактные хвосты («наруби 16 и домой», «порыбачь 5 и за мной»)
@@ -161,6 +180,38 @@ public class GregCommandParser {
         }
 
         return parseSingle(text);
+    }
+
+    private static final int MAX_CHAIN_DEPTH = 6;
+
+    private static ParsedCommand parseActionChain(String text, int depth) {
+        if (depth >= MAX_CHAIN_DEPTH - 1 || text == null || text.isBlank()) {
+            return null;
+        }
+        int bestIdx = -1;
+        String bestSep = null;
+        for (String sep : QUEUE_SEPARATORS) {
+            int idx = text.indexOf(sep);
+            if (idx > 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && sep.length() > bestSep.length()))) {
+                bestIdx = idx;
+                bestSep = sep;
+            }
+        }
+        if (bestIdx < 0 || bestSep == null) {
+            return null;
+        }
+        String part1 = text.substring(0, bestIdx).trim();
+        String part2 = text.substring(bestIdx + bestSep.length()).trim();
+        ParsedCommand first = parseSingle(part1);
+        if (!first.isActionCommand()) {
+            return null;
+        }
+        ParsedCommand restChain = parseActionChain(part2, depth + 1);
+        ParsedCommand second = (restChain != null) ? restChain : parseSingle(part2);
+        if (!second.isActionCommand()) {
+            return null;
+        }
+        return new ParsedCommand(first.action(), first.amount(), first.textA(), first.textB(), second);
     }
 
     private static ParsedCommand parseSingle(String rawNormalized) {
@@ -189,6 +240,23 @@ public class GregCommandParser {
             return negation;
         }
 
+        // 3a. Привязка сундука по категории (ПЕРЕД обычным DELIVERY_CHEST)
+        ParsedCommand bindChestCmd = parseBindChestCategory(text);
+        if (bindChestCmd != null) {
+            return bindChestCmd;
+        }
+
+        // 3b. Явные команды снятия/уборки и экипировки
+        // Строго ПЕРЕД DELIVERY_CHEST / DELIVERY_OWNER (там есть «сложи», «в руки») и ПЕРЕД BREAK_LOOKED («убери блок»)
+        ParsedCommand unequipCmd = parseUnequipItem(text, shortClean);
+        if (unequipCmd != null) {
+            return unequipCmd;
+        }
+        ParsedCommand equipCmd = parseEquipItem(text, shortClean);
+        if (equipCmd != null) {
+            return equipCmd;
+        }
+
         // 4. Команды доставки / сундука (ПЕРЕД телепортом)
         if (IN_CHEST_PATTERN.matcher(text).find() || containsAny(text,
                 "складывай сюда", "положи сюда", "клади сюда", "кидай сюда", "убирай сюда",
@@ -199,7 +267,8 @@ public class GregCommandParser {
                 "сложи ресурсы", "сложи лут", "сложи предмет", "разгрузи", "выгрузи",
                 "выложи в сундук", "отнеси на склад", "сдай лут", "сдай вещи",
                 "в бочку", "складывай в бочку", "положи в бочку", "клади в бочку")) {
-            return new ParsedCommand(Action.DELIVERY_CHEST, 0);
+            String chestItem = extractChestItemQuery(text, shortClean);
+            return new ParsedCommand(Action.DELIVERY_CHEST, 0, chestItem, null);
         }
 
         if (containsAny(text,
@@ -231,9 +300,38 @@ public class GregCommandParser {
         }
 
         if (containsAny(text,
+                "что ты обо мне знаешь", "что знаешь обо мне", "мое досье", "досье на меня",
+                "прожарь меня", "моя статистика", "расскажи обо мне")
+                || containsWord(shortClean, "досье")) {
+            return new ParsedCommand(Action.PLAYER_DOSSIER, 0);
+        }
+
+        if (containsAny(text,
                 "статистик", "сколько срубил", "сколько убил", "сколько поймал",
                 "мои косяки", "история", "достижен", "счетчик")) {
             return new ParsedCommand(Action.CHAT_STATS, 0);
+        }
+
+        // 5a0. Ревизия рюкзака, сундуков и состояния базы (печки/грядки) — ДО TORCHES_ON и разговорника
+        if (parseCheckBase(text)) {
+            return new ParsedCommand(Action.CHECK_BASE, 0);
+        }
+        ParsedCommand invCmd = parseCheckInventory(text);
+        if (invCmd != null) {
+            return invCmd;
+        }
+
+        // 5a1. Чтение табличек и книг с пером
+        if (containsAny(text,
+                "прочитай", "прочти", "зачитай", "почитай",
+                "что написано", "что там написано", "что на табличке", "что в книге")) {
+            return new ParsedCommand(Action.READ_TEXT, 0);
+        }
+
+        // 5a1b. Игровые напоминалки (ПЕРЕД GO_HOME/SMELT/MINE_ORE, т.к. текст может содержать «печку», «домой» и т.д.)
+        ParsedCommand remCmd = parseReminder(text);
+        if (remCmd != null) {
+            return remCmd;
         }
 
         // 5a. Явная команда «поставь факел» прямо сейчас (ДО TORCHES_ON и разговорника)
@@ -248,16 +346,86 @@ public class GregCommandParser {
             return new ParsedCommand(Action.PLACE_TORCH, 0);
         }
 
+        // 5a2. Крафт хлеба из пшеницы (ДО GIVE_ITEM, FARM и CHAT_FOOD)
+        ParsedCommand craftBreadCmd = parseCraftBread(text);
+        if (craftBreadCmd != null) {
+            return craftBreadCmd;
+        }
+
+        // 5a3. Лодки строго по команде (ДО TELEPORT, STAY, FOLLOW)
+        if (!isLongQuestion) {
+            ParsedCommand boatCmd = parseBoatCommand(text, shortClean, shortWords);
+            if (boatCmd != null) {
+                return boatCmd;
+            }
+        }
+
+        // 5a4. Выдача конкретного предмета / категории («дай 10 факелов», «дай хлеба», «дай кирку»)
+        // Проверяем ДО TORCHES_ON (чтобы «дай факелы»/«дай 10 факелов» не включало авто-факелы), но не ломаем «дай свет» и «дай жезл».
+        if (containsAny(text,
+                "дай жезл", "выдай жезл", "нужен жезл", "жезл грега",
+                "дай указк", "выдай указк", "нужна указк", "указка грега")
+                || (shortWords <= 2 && (containsWord(shortClean, "жезл")
+                || containsWord(shortClean, "указка")
+                || containsWord(shortClean, "указку")))) {
+            return new ParsedCommand(Action.GIVE_WAND, 0);
+        }
+
+        ParsedCommand dropItemCmd = parseDropItem(text, shortClean);
+        if (dropItemCmd != null) {
+            return dropItemCmd;
+        }
+
+        ParsedCommand giveItemCmd = parseGiveItem(text, shortClean);
+        if (giveItemCmd != null) {
+            return giveItemCmd;
+        }
+
+        // 5a5. Уборка всего дропа с земли строго по команде («собери всё с земли», «подбери весь лут»)
+        if (parseCollectDrops(text)) {
+            return new ParsedCommand(Action.COLLECT_DROPS, 0);
+        }
+
+        // 5a5b. Подбор выброшенного предмета строго по команде («на возьми алмаз», «подбери кирку», «возьми это»)
+        // Проверяем ДО CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE, чтобы «на возьми дерево» не стало рубкой!
+        ParsedCommand pickupCmd = parsePickupItem(text, shortClean, shortWords);
+        if (pickupCmd != null) {
+            return pickupCmd;
+        }
+
+        // 5a6. Зрение (один снимок экрана по явной команде) и осмотр рук игрока
+        if (parseLookScreen(text)) {
+            return new ParsedCommand(Action.LOOK_SCREEN, 0);
+        }
+        if (parseInspectHand(text)) {
+            return new ParsedCommand(Action.INSPECT_HAND, 0);
+        }
+
         // 5b. Включение авто-факелов (без ложного срабатывания на вопросы про факелы и подстроку «свет» внутри «рассвет»)
         boolean explicitTorchCmd = containsAny(text,
                 "ставь факел", "включи факел", "включи автофакел",
                 "освещай", "посвети", "дай свет", "включи свет");
         boolean isTorchQuestion = text.contains("?") || isTorchInventoryQuestion;
-        if (explicitTorchCmd || (text.contains("факелы") && !isTorchQuestion)) {
+        if (explicitTorchCmd || (text.contains("факелы") && !isTorchQuestion && !containsGiveVerb(text, shortClean))) {
             return new ParsedCommand(Action.TORCHES_ON, 0);
         }
 
-        // 6. Точка дома (ПЕРЕД телепортом и FOLLOW)
+        // 6. Точка дома и именованные метки (ПЕРЕД телепортом и FOLLOW)
+        ParsedCommand saveWpCmd = parseSaveWaypoint(shortClean);
+        if (saveWpCmd != null) {
+            return saveWpCmd;
+        }
+
+        ParsedCommand memCmd = parseMemoryFact(text, shortClean);
+        if (memCmd != null) {
+            return memCmd;
+        }
+
+        ParsedCommand listWpCmd = parseListWaypoints(text, shortClean);
+        if (listWpCmd != null) {
+            return listWpCmd;
+        }
+
         if (containsAny(text,
                 "это дом", "тут дом", "здесь дом", "запомни дом", "поставь дом",
                 "наш дом", "сохрани дом", "дом тут", "дом здесь",
@@ -268,7 +436,15 @@ public class GregCommandParser {
 
         if (IN_HOME_PATTERN.matcher(text).find() || containsAny(text,
                 "домой", "на базу", "к дому", "иди в хату", "вали в хату")) {
-            return new ParsedCommand(Action.GO_HOME, 0);
+            boolean guide = containsAny(text,
+                    "пошли домой", "пойдем домой", "веди домой",
+                    "пошли на базу", "пойдем на базу", "веди на базу");
+            return new ParsedCommand(Action.GO_HOME, 0, guide ? "GUIDE" : null, null);
+        }
+
+        ParsedCommand goWpCmd = parseGoWaypoint(text, shortClean);
+        if (goWpCmd != null) {
+            return goWpCmd;
         }
 
         // 7. Телепорт (в длинном вопросе не перехватываем широкое «сюда» / «ко мне»)
@@ -333,16 +509,7 @@ public class GregCommandParser {
             return orChoice;
         }
 
-        // 9c. Жезл Грега, переплавка/готовка и мини-строитель по зоне (ПЕРЕД CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE)
-        if (containsAny(text,
-                "дай жезл", "выдай жезл", "нужен жезл", "жезл грега",
-                "дай указк", "выдай указк", "нужна указк", "указка грега")
-                || (shortWords <= 2 && (containsWord(shortClean, "жезл")
-                || containsWord(shortClean, "указка")
-                || containsWord(shortClean, "указку")))) {
-            return new ParsedCommand(Action.GIVE_WAND, 0);
-        }
-
+        // 9c. Переплавка/готовка и мини-строитель по зоне (ПЕРЕД CHOP_WOOD/FISH/HUNT_FOOD/MINE_ORE)
         if (containsAny(text,
                 "переплав", "расплав", "плавь", "пожарь", "жарь", "запек",
                 "в печку", "в печь", "приготовь ед", "приготовь мяс", "приготовь рыб")) {
@@ -352,6 +519,15 @@ public class GregCommandParser {
         ParsedCommand breakCmd = parseBreakLooked(text);
         if (breakCmd != null) {
             return breakCmd;
+        }
+
+        // 9d. Осмотр торгов жителей/торговца и блока/моба/дропа в прицеле
+        if (parseInspectTrades(text)) {
+            return new ParsedCommand(Action.INSPECT_TRADES, 0);
+        }
+
+        if (parseInspectLooked(text)) {
+            return new ParsedCommand(Action.INSPECT_LOOKED, 0);
         }
 
         ParsedCommand buildCmd = parseBuildArea(text);
@@ -409,13 +585,6 @@ public class GregCommandParser {
                 || containsWord(shortClean, "фас")
                 || (shortWords <= 2 && containsWord(shortClean, "его"))) {
             return new ParsedCommand(Action.PRONOUN_ATTACK, 0);
-        }
-
-        if (containsAny(text, "возьми это", "подбери это", "забери это")
-                || (shortWords <= 3 && (containsWord(shortClean, "забери")
-                || containsWord(shortClean, "подбери")
-                || containsWord(shortClean, "подними")))) {
-            return new ParsedCommand(Action.PRONOUN_PICKUP, 0);
         }
 
         // 11. Охрана / атака
@@ -547,6 +716,567 @@ public class GregCommandParser {
         }
 
         return new ParsedCommand(Action.UNKNOWN, 0);
+    }
+
+    private static ParsedCommand parseBindChestCategory(String text) {
+        if (text.contains("?")) {
+            return null;
+        }
+        boolean hasChestCue = containsAny(text,
+                "сундук", "бочк",
+                "сюда складывай", "сюда клади", "сюда кидай", "сюда ложи",
+                "складывай сюда", "клади сюда", "кидай сюда", "ложи сюда",
+                "этот сундук", "это сундук", "это общий",
+                "сюда руд", "сюда кам", "сюда дерев", "сюда ед", "сюда урожа",
+                "сундук для ", "ящик для ");
+        if (!hasChestCue) {
+            return null;
+        }
+        if (containsAny(text, "общий", "общего", "общем", "остальн", "хлам", "разн", "все подряд", "основн")) {
+            return new ParsedCommand(Action.BIND_CHEST_CATEGORY, 0, "GENERAL", null);
+        }
+        if (containsAny(text, "руд", "камен", "камн", "булыж", "желез", "алмаз", "угол", "угл", "слитк", "минерал", "шахт")) {
+            return new ParsedCommand(Action.BIND_CHEST_CATEGORY, 0, "ORE_STONE", null);
+        }
+        if ((text.contains("дерев") && !text.contains("деревн"))
+                || containsAny(text, "брев", "доск", "растен", "сажен", "блок дере", "лес")) {
+            return new ParsedCommand(Action.BIND_CHEST_CATEGORY, 0, "WOOD_PLANTS", null);
+        }
+        if (containsAny(text, "ед", "урожа", "ферм", "хлеб", "мяс", "рыб", "пшениц", "овощ", "семен", "жратв", "хавч", "морков", "картош", "свекл")) {
+            return new ParsedCommand(Action.BIND_CHEST_CATEGORY, 0, "FOOD_CROPS", null);
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseCraftBread(String text) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (containsAny(text,
+                "скрафти хлеб", "скрафтить хлеб", "крафти хлеб", "хлеб скрафти",
+                "сделай хлеб", "сделать хлеб", "хлеб сделай",
+                "напеки хлеб", "испеки хлеб", "выпеки хлеб", "спеки хлеб",
+                "сделай батон", "скрафти батон", "перекрафти пшениц",
+                "из пшеницы хлеб", "хлеб из пшеницы")) {
+            return new ParsedCommand(Action.CRAFT_BREAD, 0);
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseBoatCommand(String text, String shortClean, int shortWords) {
+        if (containsAny(text,
+                "слезай с лодк", "слезь с лодк", "вылезай из лодк", "вылезь из лодк",
+                "выходи из лодк", "выйди из лодк", "покинь лодк", "выпрыгивай из лодк")) {
+            return new ParsedCommand(Action.LEAVE_BOAT, 0);
+        }
+        if (shortWords >= 1 && shortWords <= 3 && (containsWord(shortClean, "слезай")
+                || containsWord(shortClean, "слезь")
+                || containsWord(shortClean, "вылезай")
+                || containsWord(shortClean, "вылезь")
+                || containsWord(shortClean, "выпрыгивай"))) {
+            return new ParsedCommand(Action.LEAVE_BOAT, 0);
+        }
+        if (containsAny(text,
+                "садись в лодк", "сядь в лодк", "залезай в лодк", "залезь в лодк",
+                "прыгай в лодк", "лезь в лодк", "в лодку")
+                && !text.contains("?")) {
+            return new ParsedCommand(Action.BOARD_BOAT, 0);
+        }
+        return null;
+    }
+
+    private static boolean containsGiveVerb(String text, String shortClean) {
+        return containsWord(shortClean, "дай")
+                || containsWord(shortClean, "дашь")
+                || containsWord(shortClean, "отдай")
+                || containsWord(shortClean, "скинь")
+                || containsWord(shortClean, "подкинь")
+                || containsWord(shortClean, "передай")
+                || containsWord(shortClean, "поделись")
+                || containsWord(shortClean, "выдай")
+                || containsAny(text, "брось мне", "кинь мне", "выкинь мне", "перекинь мне");
+    }
+
+    public static String extractGiveItemKey(String rawText) {
+        String text = normalize(rawText);
+        if (containsAny(text, "факел")) return "TORCH";
+        if (containsAny(text, "хлеб", "батон")) return "BREAD";
+        if (containsAny(text, "кирк")) return "PICKAXE";
+        if (containsAny(text, "топор")) return "AXE";
+        if (containsAny(text, "меч")) return "SWORD";
+        if (containsAny(text, "лопат")) return "SHOVEL";
+        if (containsAny(text, "мотыг")) return "HOE";
+        if (containsAny(text, "стрел")) return "ARROW";
+        if (containsAny(text, "арбалет") || Pattern.compile("(?<![а-яa-z0-9_])лук(?:а|у|ом|е)?(?![а-яa-z0-9_])").matcher(text).find()) return "BOW";
+        if (containsAny(text, "щит")) return "SHIELD";
+        if (containsAny(text, "удочк")) return "FISHING_ROD";
+        if (containsAny(text, "желез")) return "IRON";
+        if (containsAny(text, "угол", "угля", "угл")) return "COAL";
+        if (containsAny(text, "золот")) return "GOLD";
+        if (containsAny(text, "алмаз", "брюлик")) return "DIAMOND";
+        if (containsAny(text, "медн", "медь", "меди")) return "COPPER";
+        if (containsAny(text, "изумруд")) return "EMERALD";
+        if (containsAny(text, "редстоун")) return "REDSTONE";
+        if (containsAny(text, "лазурит", "ляпис")) return "LAPIS";
+        if (containsAny(text, "семен", "семян", "зерн")) return "SEEDS";
+        if (containsAny(text, "пшениц")) return "WHEAT";
+        if (containsAny(text, "морков")) return "CARROT";
+        if (containsAny(text, "картош", "картоф")) return "POTATO";
+        if (containsAny(text, "костн")) return "BONE_MEAL";
+        if (containsAny(text, "палк", "палок")) return "STICK";
+        if (containsAny(text, "доск", "досок")) return "PLANKS";
+        if ((text.contains("дерев") && !text.contains("деревн")) || containsAny(text, "бревн", "бревен", "дров")) return "WOOD";
+        if (containsAny(text, "камен", "камн", "булыж")) return "STONE";
+        if (containsAny(text, "рыб")) return "FISH";
+        if (containsAny(text, "шерст")) return "WOOL";
+        if (containsAny(text, "кож")) return "LEATHER";
+        if (containsAny(text, "земл")) return "DIRT";
+        if (containsAny(text, "песок", "песка", "песк")) return "SAND";
+        if (containsAny(text, "стекл")) return "GLASS";
+        if (containsAny(text, "ведро вод")) return "WATER_BUCKET";
+        if (containsAny(text, "еда", "еды", "еду", "пожрать", "жратв", "хавч", "перекус", "мяс", "стейк", "яблок")) return "FOOD";
+        return null;
+    }
+
+    private static String extractChestItemQuery(String text, String shortClean) {
+        if (!IN_CHEST_PATTERN.matcher(text).find() && !text.contains("в бочку")) {
+            return null;
+        }
+        String s = shortClean
+                .replaceAll("(?<![а-яa-z0-9_])(?:в\\s+этот\\s+сундук|в\\s+сундук|в\\s+эту\\s+бочку|в\\s+бочку|на\\s+склад|сюда)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:убери|положи|сложи|клади|складывай|отнеси|неси|тащи|закинь|кинь|кидай|переложи|выложи|убирай|иди|разгрузи|выгрузи|сдай)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:все|всё|вещи|ресурсы|лут|предмет|предметы|добычу|барахло|хлам|пожалуйста|плиз|пж|эти|этот|эту|это|свои|свой|свою|их|его|ее|её|нахуй|блять|уже|давай|просто|из\\s+рюкзака|из\\s+инвентаря)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private static ParsedCommand parseDropItem(String text, String shortClean) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (containsAny(text,
+                "мне", "в сундук", "в бочку", "в инвентарь", "в рюкзак", "в сумку",
+                "жезл", "указк", "факел поставь", "поставь факел")) {
+            return null;
+        }
+        boolean hasDropVerb = shortClean.matches("^(?:выкинь|выкини|выбрось|выброси)(?:\\s|$).*")
+                || containsAny(text, " выкинь ", " выкини ", " выбрось ", " выброси ")
+                || (containsAny(text, "сбрось", "скинь") && containsAny(text, "на землю"));
+        if (!hasDropVerb) {
+            return null;
+        }
+        int amount = extractAmount(text, 0);
+        String itemQuery = shortClean
+                .replaceAll("(?<![а-яa-z0-9_])(?:выкинь|выкини|выбрось|выброси|сбрось|скинь)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:на\\s+землю|из\\s+рюкзака|из\\s+инвентаря|из\\s+сумки|с\\s+себя|пожалуйста|плиз|пж|эти|этот|эту|это|свои|свой|свою|их|нахуй|блять|уже|давай|просто|штук|штуки|шт)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\b\\d+\\b", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (itemQuery.isEmpty() || itemQuery.equals("все") || itemQuery.equals("всё")) {
+            return null;
+        }
+        return new ParsedCommand(Action.DROP_ITEM, amount, itemQuery, null);
+    }
+
+    private static ParsedCommand parseGiveItem(String text, String shortClean) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (!containsGiveVerb(text, shortClean)) {
+            return null;
+        }
+        if (containsAny(text, "жезл", "указк", "свет", "пять", "подумать", "знать", "угадать", "шанс", "время", "покой")) {
+            return null;
+        }
+        String key = extractGiveItemKey(text);
+        if (key == null) {
+            String rawItem = extractRawItemQueryAfterGiveVerb(shortClean);
+            if (rawItem != null && !rawItem.isBlank() && GregItemLexicon.hasKnownItemWord(rawItem)) {
+                int amount = extractAmount(text, 0);
+                return new ParsedCommand(Action.GIVE_ITEM, amount, "CUSTOM", rawItem);
+            }
+            return null;
+        }
+        // Only treat explicit number/word count as amount; otherwise 0 (let Greg decide default count)
+        int amount = extractAmount(text, 0);
+        return new ParsedCommand(Action.GIVE_ITEM, amount, key, null);
+    }
+
+    private static String extractRawItemQueryAfterGiveVerb(String shortClean) {
+        String s = shortClean.replaceAll("^(?:дай|дашь|отдай|скинь|подкинь|передай|поделись|выдай|брось мне|кинь мне|выкинь мне|перекинь мне)\\s+", "").trim();
+        s = s.replaceAll("(?<![а-яa-z0-9_])(?:мне|пожалуйста|плиз|пж|штук|штуки|шт|стак|стака|стаков|полстака|пару|пара|немного|чуток|побольше)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\b\\d+\\b", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private static ParsedCommand parseCheckInventory(String text) {
+        if (containsAny(text, "глянь у себя", "что у себя")) {
+            return null;
+        }
+        if (containsAny(text,
+                "что у тебя в рюкзаке", "что в рюкзаке", "покажи рюкзак",
+                "что в инвентаре", "что у тебя в инвентаре", "сколько места в рюкзаке")) {
+            return new ParsedCommand(Action.CHECK_INVENTORY, 0, null, "BACKPACK");
+        }
+        if (containsAny(text,
+                "что в сундуке", "что в сундуках", "что на складе", "проверь сундуки")
+                && !containsAny(text, "для еды", "для руды", "для дерева")) {
+            return new ParsedCommand(Action.CHECK_INVENTORY, 0, null, "CHEST");
+        }
+        Matcher mWhere = Pattern.compile(
+                "(?:где\\s+(?:мои|мой|моя|мое|моё|лежит|лежат)|в\\s+каком\\s+сундуке(?:\\s+лежит|\\s+лежат)?)\\s+(.+?)[?!.,]*$"
+        ).matcher(text);
+        if (mWhere.find()) {
+            String itemQuery = mWhere.group(1)
+                    .replaceAll("(?<![а-яa-z0-9_])(?:у нас|у тебя|в рюкзаке|в сундуке|в сундуках|на складе|хранится|лежит|лежат)(?![а-яa-z0-9_])", " ")
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            if (!itemQuery.isEmpty() && !containsAny(itemQuery, "дом", "база", "метк", "точк", "мы", "ты", "он", "она", "лодк")) {
+                if (extractGiveItemKey(itemQuery) != null || GregItemLexicon.hasKnownItemWord(itemQuery)) {
+                    return new ParsedCommand(Action.CHECK_INVENTORY, 0, itemQuery, "CHEST");
+                }
+            }
+        }
+        Matcher m = Pattern.compile(
+                "(?:сколько|есть(?:\\s+ли)?)\\s+(?:у\\s+нас|у\\s+тебя|в\\s+сундуках?|на\\s+складе)\\s+(.+?)[?!.,]*$"
+        ).matcher(text);
+        if (m.find()) {
+            String itemQuery = m.group(1)
+                    .replaceAll("(?<![а-яa-z0-9_])(?:в рюкзаке|в сундуке|в сундуках|осталось|лежит|хранится)(?![а-яa-z0-9_])", " ")
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            if (!itemQuery.isEmpty() && !containsAny(itemQuery, "хп", "здоров", "дом", "настроен", "проблем", "еще")) {
+                if (extractGiveItemKey(itemQuery) != null || GregItemLexicon.hasKnownItemWord(itemQuery)) {
+                    boolean chestFocus = containsAny(text, "в сундук", "на склад");
+                    return new ParsedCommand(Action.CHECK_INVENTORY, 0, itemQuery, chestFocus ? "CHEST" : "ALL");
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean parseCheckBase(String text) {
+        return containsAny(text,
+                "проверь базу", "как там база", "как там печк", "что в печк", "что в печах",
+                "готова ли печк", "доплавила ли", "доплавилось", "созрели грядк",
+                "как там грядк", "как там огород", "как там ферм", "созрел урожай");
+    }
+
+    private static boolean parseLookScreen(String text) {
+        if (containsAny(text, "в руках", "в руке", "что я держу", "что у меня")) {
+            return false;
+        }
+        return containsAny(text,
+                "зацени дом", "зацени мой дом", "зацени постройк", "зацени базу", "зацени вид", "зацени интерьер",
+                "оцени дом", "оцени мой дом", "оцени постройк", "оцени базу", "оцени вид",
+                "как тебе дом", "как тебе мой дом", "как тебе постройк", "как тебе база", "как тебе вид",
+                "посмотри на мой дом", "посмотри на дом", "посмотри на постройк", "посмотри на экран", "посмотри на вид",
+                "глянь на экран", "глянь на дом", "глянь на мой дом", "глянь на постройк", "глянь какой вид",
+                "что видишь перед собой", "видишь что передо мной", "посмотри вокруг себя", "что вокруг нас");
+    }
+
+    private static ParsedCommand parseMemoryFact(String text, String shortClean) {
+        if (containsAny(text,
+                "что ты помнишь", "что помнишь обо мне", "какие факты помнишь",
+                "покажи память", "твой дневник", "что в памяти")) {
+            return new ParsedCommand(Action.LIST_MEMORY, 0);
+        }
+        if (containsAny(text, "очисти память", "забудь все факты", "сотри память", "удали всю память")) {
+            return new ParsedCommand(Action.FORGET_FACT, 0, "ALL", null);
+        }
+        Matcher mSave = Pattern.compile(
+                "^(?:запомни|запиши|не\\s+забудь)(?:\\s+себе)?\\s+(?:что|то\\s+что)\\s+(.+)$"
+        ).matcher(shortClean);
+        if (mSave.find()) {
+            String fact = mSave.group(1).trim();
+            if (fact.length() > 90) fact = fact.substring(0, 90).trim();
+            if (!fact.isEmpty()) {
+                return new ParsedCommand(Action.REMEMBER_FACT, 0, fact, null);
+            }
+        }
+        Matcher mForget = Pattern.compile(
+                "^(?:забудь\\s+что|забудь\\s+про|удали\\s+из\\s+памяти|сотри\\s+из\\s+памяти)\\s+(.+)$"
+        ).matcher(shortClean);
+        if (mForget.find()) {
+            String query = mForget.group(1).trim();
+            if (!query.isEmpty()) {
+                return new ParsedCommand(Action.FORGET_FACT, 0, query, null);
+            }
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseSaveWaypoint(String shortClean) {
+        Matcher m = Pattern.compile(
+                "^(?:запомни\\s+(?:это\\s+)?место\\s+как|сохрани\\s+(?:это\\s+)?место\\s+как|сохрани\\s+точку|поставь\\s+метку|запиши\\s+метку|запиши\\s+точку|назови\\s+это\\s+место)\\s+(.+)$"
+        ).matcher(shortClean);
+        if (!m.find()) {
+            return null;
+        }
+        String name = m.group(1).trim();
+        if (name.isEmpty()) return null;
+        if (name.length() > 32) name = name.substring(0, 32).trim();
+        if (name.equals("дом") || name.equals("база") || name.equals("домом") || name.equals("базой")) {
+            return new ParsedCommand(Action.SET_HOME, 0);
+        }
+        return new ParsedCommand(Action.SAVE_WAYPOINT, 0, name, null);
+    }
+
+    private static ParsedCommand parseListWaypoints(String text, String shortClean) {
+        if (containsAny(text, "какие метки", "список меток", "мои метки", "покажи метки",
+                "все метки", "какие точки", "список точек")) {
+            return new ParsedCommand(Action.LIST_WAYPOINTS, 0, null, null);
+        }
+        Matcher m = Pattern.compile("^(?:где\\s+метка|где\\s+точка)\\s+(.+)$").matcher(shortClean);
+        if (m.find()) {
+            String name = m.group(1).trim();
+            if (!name.isEmpty()) {
+                return new ParsedCommand(Action.LIST_WAYPOINTS, 0, name, null);
+            }
+        }
+        return null;
+    }
+
+    private static ParsedCommand parseGoWaypoint(String text, String shortClean) {
+        if (text.contains("?")) return null;
+        Matcher m = Pattern.compile(
+                "^(?:пошли\\s+к|пойдем\\s+к|иди\\s+к|веди\\s+к|отведи\\s+к|иди\\s+на\\s+метку|пошли\\s+на\\s+метку|к\\s+метке|на\\s+точку)\\s+(.+)$"
+        ).matcher(shortClean);
+        if (!m.find()) {
+            return null;
+        }
+        String name = m.group(1).trim();
+        if (name.isEmpty() || name.equals("мне") || name.equals("дому") || name.equals("базе")
+                || name.equals("себе") || name.equals("тебе") || name.equals("ней") || name.equals("нему")
+                || name.equals("лодке") || name.equals("верстаку") || name.equals("печке")
+                || name.equals("алмазам") || name.equals("железу") || name.equals("золоту")
+                || name.equals("редстоуну") || name.equals("лазуриту") || name.equals("углю")) {
+            return null;
+        }
+        return new ParsedCommand(Action.GO_WAYPOINT, 0, name, null);
+    }
+
+    private static ParsedCommand parseReminder(String text) {
+        Matcher m1 = Pattern.compile(
+                "(?:напомни|поставь\\s+таймер|таймер)(?:\\s+мне)?\\s+(?:через|на)\\s+(\\d+)\\s*(минут[ауы]?|мин|секунд[ауы]?|сек)\\s*(.*)$"
+        ).matcher(text);
+        if (m1.find()) {
+            return buildReminderCmd(m1.group(1), m1.group(2), m1.group(3));
+        }
+        Matcher m2 = Pattern.compile(
+                "через\\s+(\\d+)\\s*(минут[ауы]?|мин|секунд[ауы]?|сек)\\s+(?:напомни|скажи)(?:\\s+мне)?\\s*(.*)$"
+        ).matcher(text);
+        if (m2.find()) {
+            return buildReminderCmd(m2.group(1), m2.group(2), m2.group(3));
+        }
+        return null;
+    }
+
+    private static ParsedCommand buildReminderCmd(String numStr, String unit, String rawText) {
+        try {
+            int n = Integer.parseInt(numStr);
+            int seconds = unit.startsWith("мин") ? n * 60 : n;
+            seconds = Math.max(5, Math.min(3600, seconds));
+            String note = rawText == null ? "" : rawText.replaceAll("[?!.,]+$", "").trim();
+            if (note.isEmpty()) note = "время вышло";
+            if (note.length() > 100) note = note.substring(0, 100).trim();
+            return new ParsedCommand(Action.SET_REMINDER, seconds, note, null);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean parseCollectDrops(String text) {
+        if (text.contains("?")) return false;
+        return containsAny(text,
+                "собери все с земли", "подбери все с земли", "забери все с земли",
+                "собери весь лут", "подбери весь лут", "забери весь лут",
+                "собери лут вокруг", "подбери лут вокруг",
+                "собери все тут", "подбери все тут",
+                "собери все рядом", "подбери все рядом",
+                "собери дроп", "подбери дроп",
+                "собери все предметы", "подбери все предметы",
+                "убери лут с земли");
+    }
+
+    private static boolean parseInspectTrades(String text) {
+        return containsAny(text,
+                "что он продает", "что продает", "что у него в торгах",
+                "какие торги", "норм торги", "нормальные торги", "нормально торги",
+                "посмотри торги", "глянь торги", "что житель продает",
+                "что торговец продает", "стоит торговаться", "почем продает",
+                "что в продаже");
+    }
+
+    private static boolean parseInspectLooked(String text) {
+        if (containsAny(text, "биом", "ты кто", "кто ты", "кто круче", "кто лучше", "кто сильнее", "кто главный", "кто босс")) {
+            return false;
+        }
+        return containsAny(text,
+                "что это за", "что это такое", "кто это", "что за моб", "что за блок",
+                "что за штука", "что за хрень", "что за фигня", "что за предмет",
+                "сколько у него хп", "из какого мода", "из какого это мода",
+                "посмотри на этого моба", "посмотри на этот блок", "на что я смотрю");
+    }
+
+    private static boolean parseInspectHand(String text) {
+        if (containsAny(text,
+                "глянь у себя", "посмотри у себя", "что у себя", "покажи что есть")) {
+            return false;
+        }
+        return containsAny(text,
+                "смотри что есть", "смотри что у меня", "смотри что я держу", "смотри что в руках",
+                "смотри что в руке", "смотри в руку", "смотри в руки", "смотри что нашел",
+                "смотри что скрафт", "смотри что выбил", "смотри что добыл",
+                "смотри какая", "смотри какой", "смотри какое", "смотри какие",
+                "посмотри что у меня", "посмотри что в руках", "посмотри что в руке",
+                "посмотри что есть", "посмотри на это", "посмотри что я держу",
+                "глянь что у меня", "глянь что есть", "глянь в руку", "глянь в руки",
+                "глянь что в руках", "глянь на это", "глянь что я держу",
+                "что у меня в руках", "что у меня в руке", "что я держу",
+                "угадай что в руках", "как тебе это", "оцени предмет", "оцени что в руках",
+                "видишь что у меня", "видишь что в руках", "видишь что я держу");
+    }
+
+    private static ParsedCommand parseUnequipItem(String text, String shortClean) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (containsAny(text,
+                "сними с меня", "убери у меня", "убери этот блок", "убери блок",
+                "убери стену", "убирай сюда", "убери в сундук", "сложи в сундук",
+                "положи в сундук", "переложи в сундук")) {
+            return null;
+        }
+
+        if (containsWord(shortClean, "разуйся") || containsAny(text, "разуйся")) {
+            return new ParsedCommand(Action.UNEQUIP_ITEM, 0, "ботинки", "FEET");
+        }
+        if (containsWord(shortClean, "разденься") || containsAny(text, "разденься")) {
+            return new ParsedCommand(Action.UNEQUIP_ITEM, 0, "броня", "ARMOR_ALL");
+        }
+
+        boolean hasTakeOffVerb = shortClean.matches("^(?:сними|снять|сбрось|скинь\\s+с\\s+себя)(?:\\s|$).*")
+                || containsAny(text, " сними ", " снять ");
+        boolean toInventoryTarget = containsAny(text,
+                "в инвентарь", "в рюкзак", "в сумку", "к себе в рюкзак", "к себе в инвентарь");
+        boolean hasPutAwayVerb = toInventoryTarget && containsAny(text,
+                "убери", "сложи", "положи", "переложи", "закинь", "кинь", "спрячь");
+        boolean hasHideVerb = shortClean.matches("^спрячь\\s+.+") && !containsAny(text, "спрячься");
+        boolean fromHands = containsAny(text,
+                "убери из рук", "убери из руки", "убери оружие", "убери инструмент", "спрячь оружие")
+                || Pattern.compile("^убери\\s+.+\\s+из\\s+(?:левую\\s+|левой\\s+|вторую\\s+|второй\\s+|правую\\s+|правой\\s+)?рук[и]?$").matcher(shortClean).find();
+
+        if (!hasTakeOffVerb && !hasPutAwayVerb && !hasHideVerb && !fromHands) {
+            return null;
+        }
+
+        String query = shortClean
+                .replaceAll("(?<![а-яa-z0-9_])(?:сними|снять|сбрось|скинь|убери|сложи|положи|переложи|закинь|кинь|спрячь)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:к\\s+себе\\s+в\\s+рюкзак|к\\s+себе\\s+в\\s+инвентарь|в\\s+инвентарь|в\\s+рюкзак|в\\s+сумку|из\\s+левой\\s+руки|из\\s+второй\\s+руки|из\\s+правой\\s+руки|из\\s+рук|из\\s+руки|с\\s+себя|со\\s+своей\\s+головы|с\\s+ног|со\\s+спины)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:пожалуйста|плиз|пж|свои|свой|свою|свое|своё|эти|этот|эту|это|их|его|ее|её|нахуй|блять|уже|давай|лучше|просто|а|ну|и)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+
+        boolean offhandMention = containsAny(text, "левую", "левой", "вторую", "второй", "оффхенд");
+        String slotHint = detectUnequipSlotHint(query, offhandMention, hasTakeOffVerb, fromHands);
+        return new ParsedCommand(Action.UNEQUIP_ITEM, 0, query, slotHint);
+    }
+
+    private static String detectUnequipSlotHint(String query, boolean offhandMention, boolean hasTakeOffVerb, boolean fromHands) {
+        String q = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        if (containsAny(q, "ботин", "сапог", "обув", "кроссов", "тапк")) return "FEET";
+        if (containsAny(q, "шлем", "шапк", "каск")) return "HEAD";
+        if (containsAny(q, "нагруд", "кирас", "броник", "куртк", "рубах", "элитр", "крыл")) return "CHEST";
+        if (containsAny(q, "понож", "штан", "леггинс", "брюк")) return "LEGS";
+        if (containsAny(q, "брон")) return "ARMOR_ALL";
+        if (hasTakeOffVerb && (q.equals("все") || q.equals("всё") || q.equals("вещи") || q.equals("шмот"))) return "ALL";
+        if (offhandMention || containsAny(q, "щит")) return "OFFHAND";
+        if (q.isEmpty() && fromHands) return offhandMention ? "OFFHAND" : "MAINHAND";
+        return "AUTO";
+    }
+
+    private static ParsedCommand parseEquipItem(String text, String shortClean) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (containsAny(text,
+                "на возьми", "на, возьми", "на держи", "на, держи",
+                "с земли", "что я выкинул", "что я скинул",
+                "возьми себя", "возьми на заметку", "возьми в долг",
+                "надень на меня", "одень на меня",
+                "принеси в руки", "отдай в руки", "неси в руки", "скинь в руки")) {
+            return null;
+        }
+
+        boolean mentionsHand = containsAny(text,
+                "в руки", "в руку", "в правую руку", "в левую руку",
+                "во вторую руку", "в левую", "в оффхенд", "в основную руку");
+        boolean hasHoldVerb = containsAny(text, "возьми", "бери", "подержи");
+        boolean hasExplicitEquipVerb = shortClean.matches("^(?:достань|экипируй|вооружись|надень|одень|переключись на|переключи на|смени на)\\s+.+")
+                || containsAny(text, " достань ", " экипируй ", " вооружись ", " надень ", " одень ",
+                " переключись на ", " переключи на ");
+
+        if (!((hasHoldVerb && mentionsHand) || hasExplicitEquipVerb)) {
+            return null;
+        }
+
+        String slotHint;
+        if (containsAny(text, "в левую руку", "в левую", "во вторую руку", "в оффхенд")) {
+            slotHint = "OFFHAND";
+        } else if (containsAny(text, "надень", "одень")) {
+            slotHint = "ARMOR";
+        } else {
+            slotHint = "MAINHAND";
+        }
+
+        String itemQuery = shortClean
+                .replaceAll("(?<![а-яa-z0-9_])(?:возьми|бери|подержи|достань|экипируй|вооружись|надень|одень|переключись|переключи|смени|на)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:в\\s+левую\\s+руку|во\\s+вторую\\s+руку|в\\s+правую\\s+руку|в\\s+основную\\s+руку|в\\s+левую|в\\s+оффхенд|в\\s+руки|в\\s+руку|на\\s+себя|из\\s+рюкзака|из\\s+инвентаря|из\\s+сумки)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:пожалуйста|плиз|пж|себе|у\\s+себя|свой|свою|свое|своё|свои|быстро|давай|лучше|уже|просто|хотя\\s+бы|а|ну|и)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+
+        if (itemQuery.isEmpty()
+                || itemQuery.equals("себя")
+                || itemQuery.equals("это")
+                || itemQuery.equals("все")
+                || itemQuery.equals("всё")) {
+            return null;
+        }
+        return new ParsedCommand(Action.EQUIP_ITEM, 0, itemQuery, slotHint);
+    }
+
+    private static ParsedCommand parsePickupItem(String text, String shortClean, int shortWords) {
+        if (text.contains("?")) {
+            return null;
+        }
+        if (containsAny(text, "возьми себя", "возьми на заметку", "возьми в долг", "держи себя", "держи себе", "оставь себе")) {
+            return null;
+        }
+        boolean explicitHandover = containsAny(text,
+                "на возьми", "на, возьми", "на держи", "на, держи", "на подбери", "на, подбери",
+                "я тебе кинул", "я тебе скинул", "я тебе бросил", "я тебе выкинул",
+                "подбери с земли", "возьми с земли", "забери с земли", "подними с земли",
+                "подбери что я выкинул", "возьми что я скинул", "подбери это", "возьми это", "забери это");
+        boolean startsWithPickupVerb = shortClean.matches("^(?:подбери|подними|забери|возьми)(?:\\s|$).*");
+        if (!explicitHandover && !startsWithPickupVerb) {
+            return null;
+        }
+        // Keep bare "возьми" / "забери" / "подбери" / "подними" <= 3 words as generic pickup
+        if (!explicitHandover && shortWords > 6) {
+            return null;
+        }
+        String query = shortClean
+                .replaceAll("^(?:на\\s+)?(?:возьми|держи|подбери|подними|забери)\\s*", "")
+                .replaceAll("^(?:я\\s+тебе\\s+(?:кинул|скинул|бросил|выкинул))\\s*", "")
+                .replaceAll("(?<![а-яa-z0-9_])(?:с земли|что я выкинул|что я скинул|пожалуйста|плиз|пж|это|этот|эту|эти|вот|вон|тут|там|здесь|рядом|вещь|вещи|предмет|лут|штуку|все|всё|тебе|себе)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return new ParsedCommand(Action.PRONOUN_PICKUP, 0, query.isEmpty() ? null : query, null);
     }
 
     private static ParsedCommand parseNegation(String text) {
@@ -1027,7 +1757,10 @@ public class GregCommandParser {
             case "иди", "пошли", "пойдем", "двигай", "бежим", "следуй",
                  "тп", "телепорт", "ставь", "включи", "освещай", "посвети",
                  "принеси", "добудь", "налови", "накопай", "построй", "выровняй",
-                 "сноси", "снеси", "убери", "сломай" -> true;
+                 "сноси", "снеси", "убери", "сломай",
+                 "дай", "скинь", "подкинь", "передай", "скрафти",
+                 "садись", "залезай", "слезай", "вылезай",
+                 "смотри", "посмотри", "глянь", "возьми", "подбери", "подними", "забери" -> true;
             default -> false;
         };
     }

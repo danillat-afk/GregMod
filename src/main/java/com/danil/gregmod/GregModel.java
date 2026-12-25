@@ -8,6 +8,10 @@ import net.minecraft.client.model.geom.builders.CubeDeformation;
 import net.minecraft.client.model.geom.builders.LayerDefinition;
 import net.minecraft.client.model.geom.builders.MeshDefinition;
 import net.minecraft.client.model.geom.builders.PartDefinition;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.BowItem;
+import net.minecraft.world.item.CrossbowItem;
+import net.minecraft.world.item.Items;
 
 public class GregModel extends HumanoidModel<GregEntity> {
 
@@ -46,6 +50,28 @@ public class GregModel extends HumanoidModel<GregEntity> {
         );
 
         return LayerDefinition.create(mesh, 64, 64);
+    }
+
+    @Override
+    public void prepareMobModel(GregEntity entity, float limbSwing, float limbSwingAmount, float partialTick) {
+        super.prepareMobModel(entity, limbSwing, limbSwingAmount, partialTick);
+        this.rightArmPose = entity.getMainHandItem().isEmpty() ? ArmPose.EMPTY : ArmPose.ITEM;
+        this.leftArmPose = entity.getOffhandItem().isEmpty() ? ArmPose.EMPTY : ArmPose.ITEM;
+
+        if (entity.isUsingItem()) {
+            if (entity.getUsedItemHand() == InteractionHand.OFF_HAND && entity.getOffhandItem().is(Items.SHIELD)) {
+                this.leftArmPose = ArmPose.BLOCK;
+            } else if (entity.getUsedItemHand() == InteractionHand.MAIN_HAND
+                    && entity.getMainHandItem().getItem() instanceof BowItem) {
+                this.rightArmPose = ArmPose.BOW_AND_ARROW;
+            } else if (entity.getUsedItemHand() == InteractionHand.MAIN_HAND
+                    && entity.getMainHandItem().getItem() instanceof CrossbowItem) {
+                this.rightArmPose = ArmPose.CROSSBOW_CHARGE;
+            }
+        } else if (entity.getMainHandItem().getItem() instanceof CrossbowItem
+                && CrossbowItem.isCharged(entity.getMainHandItem())) {
+            this.rightArmPose = ArmPose.CROSSBOW_HOLD;
+        }
     }
 
     @Override

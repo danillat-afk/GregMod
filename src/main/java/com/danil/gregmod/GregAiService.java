@@ -26,10 +26,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
@@ -187,9 +190,7 @@ public final class GregAiService {
                 cfg.voiceModel = (parsed.voiceModel != null && !parsed.voiceModel.trim().isEmpty())
                         ? normalizeModelName(parsed.voiceModel.trim())
                         : "models/gemini-3.1-flash-live-preview";
-                cfg.voiceName = (parsed.voiceName != null && !parsed.voiceName.trim().isEmpty())
-                        ? parsed.voiceName.trim()
-                        : "Puck";
+                cfg.voiceName = "Puck";
                 cfg.voiceRadiusBlocks = clamp(parsed.voiceRadiusBlocks != null ? parsed.voiceRadiusBlocks : 24, 4, 64);
                 cfg.voiceSubtitles = parsed.voiceSubtitles != null ? parsed.voiceSubtitles : true;
                 cfg.voiceIdleTimeoutSeconds = clamp(
@@ -231,7 +232,7 @@ public final class GregAiService {
                 (c.voiceModel == null || c.voiceModel.isBlank())
                         ? "models/gemini-3.1-flash-live-preview"
                         : normalizeModelName(c.voiceModel.trim()),
-                (c.voiceName == null || c.voiceName.isBlank()) ? "Puck" : c.voiceName.trim(),
+                "Puck",
                 clamp(c.voiceRadiusBlocks != null ? c.voiceRadiusBlocks : 24, 4, 64),
                 c.voiceSubtitles == null || c.voiceSubtitles,
                 clamp(c.voiceIdleTimeoutSeconds != null ? c.voiceIdleTimeoutSeconds : 60, 15, 300),
@@ -247,24 +248,6 @@ public final class GregAiService {
         }
         boolean next = !(config.voiceSubtitles == null || config.voiceSubtitles);
         config.voiceSubtitles = next;
-        saveConfigLocked();
-        return next;
-    }
-
-    public static synchronized String cycleVoiceName() {
-        if (!initialized) {
-            init();
-        }
-        String current = (config.voiceName == null || config.voiceName.isBlank()) ? "Puck" : config.voiceName.trim();
-        int idx = 0;
-        for (int i = 0; i < SUPPORTED_VOICES.size(); i++) {
-            if (SUPPORTED_VOICES.get(i).equalsIgnoreCase(current)) {
-                idx = i;
-                break;
-            }
-        }
-        String next = SUPPORTED_VOICES.get((idx + 1) % SUPPORTED_VOICES.size());
-        config.voiceName = next;
         saveConfigLocked();
         return next;
     }
@@ -290,7 +273,161 @@ public final class GregAiService {
         if (greg == null || player == null) {
             return "";
         }
-        return buildContextSummary(greg, player, null);
+        return formatContextFields(buildContextFieldsForVoice(greg, player));
+    }
+
+    public static Map<String, String> buildContextFieldsForVoice(GregEntity greg, ServerPlayer player) {
+        Map<String, String> m = new LinkedHashMap<>();
+        if (greg == null || player == null) {
+            return m;
+        }
+        m.put("HP", Math.round(greg.getHealth()) + "/" + Math.round(greg.getMaxHealth()));
+        m.put("игрокHP", Math.round(player.getHealth()) + "/" + Math.round(player.getMaxHealth()));
+        m.put("настр", String.valueOf(greg.getMood()));
+        if (greg.isOnStrike()) {
+            m.put("статус", "ЗАБАСТОВКА");
+        }
+        m.put("дело", GregDialogueEngine.describeModeRu(greg.getMode()));
+        m.put("рука", describeItem(greg.getMainHandItem()));
+        String equipped = greg.describeEquippedForAi();
+        if (!equipped.isEmpty()) {
+            m.put("надето", equipped);
+        }
+        m.put("рюк", greg.countOccupiedBackpackSlots() + "/27");
+        m.put("рюкПредм", greg.describeBackpackCompactForAi(8));
+        m.put("уИгрока", GregItemCatalog.describeHandsForAi(player));
+        String structLabel = greg.getActiveStructureLabel();
+        if (!structLabel.isEmpty()) {
+            m.put("место", structLabel);
+        }
+        if (greg.isAtHome()) {
+            m.put("дома", "да");
+        } else if (greg.hasHomeInCurrentDimension()) {
+            m.put("дом", greg.getDistanceToHomeBlocks() + "б");
+        }
+        m.put("крыша", greg.isUnderRoof() ? "да" : "нет");
+        m.put("факелы", String.valueOf(greg.countTorches()));
+        long dayTime = greg.level().getDayTime() % 24000L;
+        String weather = (dayTime >= 13000L && dayTime <= 23000L) ? "ночь" : "день";
+        if (greg.level().isThundering()) weather += "/гроза";
+        else if (greg.level().isRaining()) weather += "/дождь";
+        m.put("время", weather);
+        List<Monster> nearbyMobs = greg.level().getEntitiesOfClass(
+                Monster.class,
+                greg.getBoundingBox().inflate(12.0),
+                Monster::isAlive
+        );
+        if (!nearbyMobs.isEmpty()) {
+            nearbyMobs.sort(Comparator.comparingDouble(greg::distanceToSqr));
+            Monster closest = nearbyMobs.get(0);
+            m.put("враг", closest instanceof Creeper ? "крипер" : closest.getName().getString());
+        }
+        String memFacts = greg.getMemoryFactsForAi();
+        if (!memFacts.isEmpty()) {
+            m.put("память", memFacts);
+        }
+        return m;
+    }
+
+    public static String formatContextFields(Map<String, String> fields) {
+        if (fields == null || fields.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("[К]");
+        for (var e : fields.entrySet()) {
+            sb.append(" ").append(e.getKey()).append(":").append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    public static void requestVisionChatReply(
+            GregEntity greg,
+            ServerPlayer player,
+            String rawPlayerMessage,
+            byte[] jpegBytes
+    ) {
+        if (!initialized) init();
+        if (greg == null || player == null || jpegBytes == null || jpegBytes.length == 0) {
+            if (greg != null && player != null) greg.chatToOwner(player, GregSpeech.visionFailed());
+            return;
+        }
+        String apiKey = getActiveApiKey();
+        if (!config.aiEnabled || apiKey.isEmpty()) {
+            greg.chatToOwner(player, GregSpeech.visionFailed());
+            return;
+        }
+        MinecraftServer server = player.getServer();
+        if (server == null) return;
+        UUID playerId = player.getUUID();
+        if (System.currentTimeMillis() < rateLimitedUntilMs || !IN_FLIGHT.add(playerId)) {
+            greg.chatToOwner(player, GregSpeech.visionFailed());
+            return;
+        }
+        try {
+            String contextLine = buildContextSummary(greg, player, null);
+            String prompt = contextLine + " Игрок показал снимок экрана и сказал: \""
+                    + (rawPlayerMessage == null ? "зацени" : rawPlayerMessage.trim())
+                    + "\". Коротко (1–2 фразы) прокомментируй то, что реально видишь на картинке!";
+            JsonObject root = new JsonObject();
+            JsonObject sys = new JsonObject();
+            JsonArray sysParts = new JsonArray();
+            JsonObject sysText = new JsonObject();
+            sysText.addProperty("text", buildSystemPrompt());
+            sysParts.add(sysText);
+            sys.add("parts", sysParts);
+            root.add("systemInstruction", sys);
+
+            JsonArray contents = new JsonArray();
+            JsonObject userContent = new JsonObject();
+            userContent.addProperty("role", "user");
+            JsonArray parts = new JsonArray();
+            JsonObject txtPart = new JsonObject();
+            txtPart.addProperty("text", prompt);
+            parts.add(txtPart);
+            JsonObject imgPart = new JsonObject();
+            JsonObject inline = new JsonObject();
+            inline.addProperty("mimeType", "image/jpeg");
+            inline.addProperty("data", Base64.getEncoder().encodeToString(jpegBytes));
+            imgPart.add("inlineData", inline);
+            parts.add(imgPart);
+            userContent.add("parts", parts);
+            contents.add(userContent);
+            root.add("contents", contents);
+
+            JsonObject genConfig = new JsonObject();
+            genConfig.addProperty("temperature", 0.8);
+            genConfig.addProperty("maxOutputTokens", 180);
+            root.add("generationConfig", genConfig);
+
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(ENDPOINT_URL))
+                    .timeout(Duration.ofSeconds(config.timeoutSeconds))
+                    .header("Content-Type", "application/json")
+                    .header("x-goog-api-key", apiKey)
+                    .POST(HttpRequest.BodyPublishers.ofString(root.toString(), StandardCharsets.UTF_8))
+                    .build();
+            HTTP_CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                    .whenComplete((resp, err) -> {
+                        IN_FLIGHT.remove(playerId);
+                        server.execute(() -> {
+                            ServerPlayer live = server.getPlayerList().getPlayer(playerId);
+                            if (live == null) return;
+                            GregEntity liveGreg = GregMod.findGreg(live);
+                            if (liveGreg == null) return;
+                            if (err != null || resp == null || resp.statusCode() != 200) {
+                                liveGreg.chatToOwner(live, GregSpeech.visionFailed());
+                                return;
+                            }
+                            ParsedAiReply parsed = extractParsedReply(resp.body());
+                            if (parsed == null || parsed.text() == null || parsed.text().isBlank()) {
+                                liveGreg.chatToOwner(live, GregSpeech.visionFailed());
+                                return;
+                            }
+                            liveGreg.chatToOwner(live, parsed.text());
+                        });
+                    });
+        } catch (Throwable t) {
+            IN_FLIGHT.remove(playerId);
+            greg.chatToOwner(player, GregSpeech.visionFailed());
+        }
     }
 
     private static String getActiveApiKey() {
@@ -477,7 +614,7 @@ public final class GregAiService {
                  "MINE_ORE", "MINE_COAL", "MINE_IRON", "MINE_COPPER",
                  "MINE_GOLD", "MINE_REDSTONE", "MINE_LAPIS", "MINE_DIAMOND", "MINE_EMERALD",
                  "MINE_TUNNEL", "MINE_DOWN",
-                 "SMELT", "BREAK_LOOKED",
+                 "SMELT", "CRAFT_BREAD", "BREAK_LOOKED",
                  "BUILD_FLATTEN", "BUILD_FLOOR", "BUILD_WALLS" -> true;
             default -> false;
         };
@@ -511,6 +648,9 @@ public final class GregAiService {
             }
             case "TELEPORT" -> {
                 greg.clearQueuedTask();
+                if (greg.isPassenger()) {
+                    greg.stopRiding();
+                }
                 greg.teleportTo(player.getX() + 2.0, player.getY(), player.getZ() + 2.0);
                 greg.setMode(GregEntity.Mode.FOLLOW);
                 greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.teleport());
@@ -649,15 +789,282 @@ public final class GregAiService {
             }
             case "DELIVER_CHEST" -> {
                 greg.clearQueuedTask();
-                if (greg.getLinkedChestPos() == null) {
+                if (!greg.hasAnyLinkedChest()) {
                     greg.chatToOwner(player, GregSpeech.chestNotFound());
                 } else {
                     greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
-                    if (!greg.startManualDelivery(player, GregEntity.DeliveryMode.TO_CHEST)) {
+                    GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                    String specificItem = (parsed.action() == GregCommandParser.Action.DELIVERY_CHEST
+                            && parsed.textA() != null && !parsed.textA().isBlank())
+                            ? parsed.textA()
+                            : null;
+                    if (specificItem != null) {
+                        GregEntity.StoreItemStartResult res = greg.startManualDeliveryItem(
+                                player, GregEntity.DeliveryMode.TO_CHEST, specificItem);
+                        if (res.started()) {
+                            greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.chestStoreItemStart(res.itemLabel()));
+                            return hasAiText;
+                        } else {
+                            greg.chatToOwner(player, GregSpeech.giveItemNotFound(res.itemLabel()));
+                        }
+                    } else if (!greg.startManualDelivery(player, GregEntity.DeliveryMode.TO_CHEST)) {
                         greg.chatToOwner(player, GregSpeech.chestNothingToStore());
                     }
                 }
                 return false;
+            }
+            case "DROP_ITEM" -> {
+                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                String query = (parsed.action() == GregCommandParser.Action.DROP_ITEM && parsed.textA() != null)
+                        ? parsed.textA()
+                        : (rawPlayerMessage == null ? "" : rawPlayerMessage.trim());
+                int amount = parsed.action() == GregCommandParser.Action.DROP_ITEM
+                        ? parsed.amount()
+                        : GregCommandParser.extractAmount(rawPlayerMessage, 0);
+                GregEntity.DropItemResult res = greg.dropRequestedItem(player, query, amount);
+                if (res.dropped()) {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.dropItemDone(res.itemLabel(), res.count()));
+                    return hasAiText;
+                } else {
+                    greg.chatToOwner(player, GregSpeech.dropItemNotFound(res.itemLabel()));
+                    return false;
+                }
+            }
+            case "GIVE_ITEM" -> {
+                greg.clearQueuedTask();
+                String key = GregCommandParser.extractGiveItemKey(rawPlayerMessage);
+                int amount = GregCommandParser.extractAmount(rawPlayerMessage, 0);
+                if (key == null) {
+                    greg.chatToOwner(player, textOrFallback);
+                    return hasAiText;
+                }
+                GregEntity.GiveItemResult res = greg.startGiveItem(player, key, rawPlayerMessage, amount);
+                if (!res.found()) {
+                    greg.chatToOwner(player, GregSpeech.giveItemNotFound(res.itemLabel()));
+                } else if (res.deliveredNow()) {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.giveItemDone(res.itemLabel(), res.count()));
+                    return hasAiText;
+                } else {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.giveItemComing(res.itemLabel()));
+                    return hasAiText;
+                }
+                return false;
+            }
+            case "EQUIP_ITEM" -> {
+                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                String query;
+                String slotHint = "MAINHAND";
+                if (parsed.action() == GregCommandParser.Action.EQUIP_ITEM && parsed.textA() != null && !parsed.textA().isBlank()) {
+                    query = parsed.textA();
+                    slotHint = parsed.textB() != null ? parsed.textB() : "MAINHAND";
+                } else {
+                    String key = GregCommandParser.extractGiveItemKey(rawPlayerMessage);
+                    query = key != null ? rawPlayerMessage : "";
+                    String low = rawPlayerMessage == null ? "" : rawPlayerMessage.toLowerCase(java.util.Locale.ROOT).replace('ё', 'е');
+                    if (low.contains("лев") || low.contains("втор") || low.contains("оффхенд")) {
+                        slotHint = "OFFHAND";
+                    }
+                }
+                if (query.isEmpty()) {
+                    greg.chatToOwner(player, textOrFallback);
+                    return hasAiText;
+                }
+                GregEntity.EquipResult res = greg.equipRequestedItem(player, query, slotHint);
+                if (res.unequipped()) {
+                    if (res.ok()) {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.unequipDone(res.itemLabel()));
+                        return hasAiText;
+                    } else if (res.backpackFull()) {
+                        greg.chatToOwner(player, GregSpeech.unequipBackpackFull(res.itemLabel()));
+                    } else {
+                        greg.chatToOwner(player, GregSpeech.unequipNothingHeld());
+                    }
+                    return false;
+                } else if (res.alreadyHeld()) {
+                    greg.chatToOwner(player, GregSpeech.equipAlreadyHeld(res.itemLabel()));
+                    return false;
+                } else if (res.ok()) {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.equipDone(res.itemLabel(), res.slotLabel()));
+                    return hasAiText;
+                } else if (res.backpackFull()) {
+                    greg.chatToOwner(player, GregSpeech.unequipBackpackFull(res.itemLabel()));
+                    return false;
+                } else {
+                    greg.chatToOwner(player, GregSpeech.equipNotFound(res.itemLabel()));
+                    return false;
+                }
+            }
+            case "UNEQUIP_ITEM" -> {
+                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                String query = "";
+                String slotHint = "AUTO";
+                if (parsed.action() == GregCommandParser.Action.UNEQUIP_ITEM) {
+                    query = parsed.textA() == null ? "" : parsed.textA();
+                    slotHint = parsed.textB() == null ? "AUTO" : parsed.textB();
+                } else {
+                    query = rawPlayerMessage == null ? "" : rawPlayerMessage.trim();
+                }
+                GregEntity.UnequipResult res = greg.unequipRequestedItem(player, query, slotHint);
+                if (res.ok()) {
+                    if (res.backpackFull()) {
+                        greg.chatToOwner(player, GregSpeech.unequipPartialBackpackFull(res.itemLabel()));
+                    } else if (res.itemLabel().contains(", ")) {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.unequipMultipleDone(res.itemLabel()));
+                        return hasAiText;
+                    } else {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.unequipDone(res.itemLabel()));
+                        return hasAiText;
+                    }
+                    return false;
+                } else if (res.alreadyInBackpack()) {
+                    greg.chatToOwner(player, GregSpeech.unequipAlreadyInBackpack(res.itemLabel()));
+                    return false;
+                } else if (res.backpackFull()) {
+                    greg.chatToOwner(player, GregSpeech.unequipBackpackFull(res.itemLabel()));
+                    return false;
+                } else if (res.itemLabel().isEmpty()) {
+                    greg.chatToOwner(player, GregSpeech.unequipNothingHeld());
+                    return false;
+                } else {
+                    greg.chatToOwner(player, GregSpeech.unequipNotWorn(res.itemLabel()));
+                    return false;
+                }
+            }
+            case "BOARD_BOAT" -> {
+                greg.clearQueuedTask();
+                GregEntity.BoardBoatResult res = greg.startBoardBoat(player);
+                switch (res) {
+                    case MOUNTED -> {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.boatBoarded());
+                        return hasAiText;
+                    }
+                    case APPROACHING -> {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.boatApproaching());
+                        return hasAiText;
+                    }
+                    case ALREADY_IN -> greg.chatToOwner(player, GregSpeech.boatAlreadyIn());
+                    case NO_BOAT -> greg.chatToOwner(player, GregSpeech.boatNotFound());
+                    case NO_SPACE -> greg.chatToOwner(player, GregSpeech.boatNoSpace());
+                }
+                return false;
+            }
+            case "LEAVE_BOAT" -> {
+                greg.clearQueuedTask();
+                if (greg.leaveBoat(player)) {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.boatLeft());
+                    return hasAiText;
+                }
+                greg.chatToOwner(player, GregSpeech.boatNotInBoat());
+                return false;
+            }
+            case "CRAFT_BREAD" -> {
+                greg.clearQueuedTask();
+                GregEntity.CraftBreadResult res = greg.startCraftBread(player);
+                switch (res) {
+                    case STARTED -> {
+                        greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.craftBreadStart());
+                        return hasAiText;
+                    }
+                    case NO_WHEAT -> greg.chatToOwner(player, GregSpeech.craftBreadNoWheat());
+                    case NO_TABLE -> greg.chatToOwner(player, GregSpeech.craftBreadNoTable());
+                }
+                return false;
+            }
+            case "BIND_CHEST_ORE", "BIND_CHEST_WOOD", "BIND_CHEST_FOOD", "BIND_CHEST_GENERAL" -> {
+                GregEntity.ChestCategory cat = switch (actionTag) {
+                    case "BIND_CHEST_ORE" -> GregEntity.ChestCategory.ORE_STONE;
+                    case "BIND_CHEST_WOOD" -> GregEntity.ChestCategory.WOOD_PLANTS;
+                    case "BIND_CHEST_FOOD" -> GregEntity.ChestCategory.FOOD_CROPS;
+                    default -> GregEntity.ChestCategory.GENERAL;
+                };
+                if (GregMod.tryBindLookedChestCategory(player, greg, cat)) {
+                    greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.chestBoundCategory(cat.labelRu()));
+                    return hasAiText;
+                }
+                greg.chatToOwner(player, GregSpeech.chestNotFound());
+                return false;
+            }
+            case "INSPECT_HAND" -> {
+                greg.getLookControl().setLookAt(player, 30.0f, 30.0f);
+                greg.chatToOwner(player, hasAiText ? aiText : GregDialogueEngine.buildInspectHandReply(greg, player));
+                return hasAiText;
+            }
+            case "INSPECT_LOOKED" -> {
+                GregWorldSense.LookedTargetResult res = GregWorldSense.inspectLookedTarget(greg, player);
+                greg.chatToOwner(player, (res.found() && hasAiText) ? aiText : res.chatReply());
+                return res.found() && hasAiText;
+            }
+            case "INSPECT_TRADES" -> {
+                GregWorldSense.TradeInspectResult res = GregWorldSense.inspectLookedTrades(greg, player);
+                greg.chatToOwner(player, (res.found() && hasAiText) ? aiText : res.chatReply());
+                return res.found() && hasAiText;
+            }
+            case "COLLECT_DROPS" -> {
+                greg.clearQueuedTask();
+                int found = greg.startCollectDrops(player);
+                if (found > 0) {
+                    greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.collectDropsStart(found));
+                    return hasAiText;
+                }
+                greg.chatToOwner(player, GregSpeech.collectDropsNone());
+                return false;
+            }
+            case "READ_TEXT" -> {
+                GregWorldSense.ReadTextResult res = GregWorldSense.readSignOrBook(greg, player);
+                greg.chatToOwner(player, (res.found() && hasAiText) ? aiText : res.chatReply());
+                return res.found() && hasAiText;
+            }
+            case "CHECK_INVENTORY" -> {
+                GregWorldSense.StockAuditResult res = GregWorldSense.auditStock(greg, player, null, true);
+                greg.chatToOwner(player, res.chatReply());
+                return false;
+            }
+            case "CHECK_BASE" -> {
+                GregWorldSense.BaseReportResult res = GregWorldSense.inspectBaseState(greg, player);
+                greg.chatToOwner(player, res.chatReply());
+                return false;
+            }
+            case "REMEMBER_FACT" -> {
+                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                String fact = (parsed.action() == GregCommandParser.Action.REMEMBER_FACT && parsed.textA() != null)
+                        ? parsed.textA()
+                        : (rawPlayerMessage == null ? "" : rawPlayerMessage.trim());
+                int st = greg.rememberFact(fact);
+                if (st > 0) greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.memorySaved(fact));
+                else if (st == 0) greg.chatToOwner(player, GregSpeech.memoryAlreadyKnown(fact));
+                else greg.chatToOwner(player, GregSpeech.visionFailed());
+                return st > 0 && hasAiText;
+            }
+            case "FORGET_FACT" -> {
+                GregCommandParser.ParsedCommand parsed = GregCommandParser.parse(rawPlayerMessage);
+                String q = (parsed.action() == GregCommandParser.Action.FORGET_FACT && parsed.textA() != null)
+                        ? parsed.textA()
+                        : (rawPlayerMessage == null ? "" : rawPlayerMessage.trim());
+                String removed = greg.forgetFact(q);
+                if ("ALL".equals(removed)) greg.chatToOwner(player, GregSpeech.memoryCleared());
+                else if (removed != null) greg.chatToOwner(player, GregSpeech.memoryForgotten(removed));
+                else greg.chatToOwner(player, GregSpeech.memoryNotFound(q));
+                return false;
+            }
+            case "LOOK_SCREEN" -> {
+                GregMod.triggerVisionChat(player, greg, rawPlayerMessage);
+                return false;
+            }
+            case "PLAYER_DOSSIER" -> {
+                GregWorldSense.DossierResult res = GregWorldSense.buildPlayerDossier(player);
+                greg.chatToOwner(player, hasAiText ? aiText : res.chatReply());
+                return hasAiText;
+            }
+            case "LIST_WAYPOINTS" -> {
+                greg.chatToOwner(player, GregDialogueEngine.buildWaypointsReply(greg, null));
+                return false;
+            }
+            case "PICKUP_ITEM" -> {
+                greg.clearQueuedTask();
+                GregEntity.PickupStartResult res = greg.startPickupDroppedItem(player, null);
+                greg.chatToOwner(player, (res.found() && hasAiText) ? aiText : res.replyText());
+                return res.found() && hasAiText;
             }
             case "DELIVER_OWNER" -> {
                 greg.clearQueuedTask();
@@ -781,9 +1188,15 @@ public final class GregAiService {
                 + "[ACT:FOLLOW] [ACT:STAY] [ACT:GUARD] [ACT:TELEPORT] [ACT:GO_HOME] [ACT:CHOP_WOOD] [ACT:FISH] [ACT:HUNT_FOOD] "
                 + "[ACT:MINE_ORE] [ACT:MINE_COAL] [ACT:MINE_IRON] [ACT:MINE_COPPER] [ACT:MINE_GOLD] [ACT:MINE_REDSTONE] [ACT:MINE_LAPIS] [ACT:MINE_DIAMOND] [ACT:MINE_EMERALD] [ACT:MINE_TUNNEL] [ACT:MINE_DOWN] [ACT:SMELT] [ACT:FARM] "
                 + "[ACT:BUILD_FLATTEN] [ACT:BUILD_FLOOR] [ACT:BUILD_WALLS] "
-                + "[ACT:BREAK_LOOKED] [ACT:DELIVER_CHEST] [ACT:DELIVER_OWNER] [ACT:PLACE_TORCH] [ACT:TORCHES_ON] [ACT:TORCHES_OFF], "
+                + "[ACT:BREAK_LOOKED] [ACT:DELIVER_CHEST] [ACT:DELIVER_OWNER] [ACT:PLACE_TORCH] [ACT:TORCHES_ON] [ACT:TORCHES_OFF] "
+                + "[ACT:GIVE_ITEM] [ACT:DROP_ITEM] [ACT:EQUIP_ITEM] [ACT:UNEQUIP_ITEM] [ACT:BOARD_BOAT] [ACT:LEAVE_BOAT] [ACT:CRAFT_BREAD] "
+                + "[ACT:BIND_CHEST_ORE] [ACT:BIND_CHEST_WOOD] [ACT:BIND_CHEST_FOOD] [ACT:BIND_CHEST_GENERAL] "
+                + "[ACT:INSPECT_HAND] [ACT:INSPECT_LOOKED] [ACT:INSPECT_TRADES] [ACT:READ_TEXT] [ACT:CHECK_INVENTORY] [ACT:CHECK_BASE] "
+                + "[ACT:REMEMBER_FACT] [ACT:FORGET_FACT] [ACT:LOOK_SCREEN] "
+                + "[ACT:PLAYER_DOSSIER] [ACT:LIST_WAYPOINTS] [ACT:PICKUP_ITEM] [ACT:COLLECT_DROPS], "
                 + "затем пробел и реплика. Ставя тег [ACT:...], НЕ отказывайся и НЕ пиши 'я бастую' — ты реально идёшь делать! "
-                + "Разница: [ACT:BUILD_FLATTEN] — снести всю постройку/стены/выровнять зону; [ACT:BREAK_LOOKED] — убрать один блок или висящую доску; "
+                + "Разница: [ACT:EQUIP_ITEM] — взять предмет из своего рюкзака в руки/надеть; [ACT:UNEQUIP_ITEM] — снять броню/ботинки/шлем/щит или убрать предмет с себя/из рук обратно в рюкзак; [ACT:DROP_ITEM] — выкинуть предмет из рюкзака на землю; [ACT:DELIVER_CHEST] — сложить добычу или конкретный предмет в сундук; "
+                + "[ACT:BUILD_FLATTEN] — снести всю постройку/стены/выровнять зону; [ACT:BREAK_LOOKED] — убрать один блок или висящую доску; "
                 + "[ACT:PLACE_TORCH] — поставить факел прямо сейчас, [ACT:TORCHES_ON] — включить авто-факелы. "
                 + "Если в [К] указано крыша:да или дома:да — ты под крышей, НЕ говори что вы под открытым небом или мокнете; "
                 + "если факелы:0 — честно говори, что факелов нет. "
@@ -800,14 +1213,65 @@ public final class GregAiService {
         }
         sb.append(" дело:").append(GregDialogueEngine.describeModeRu(greg.getMode()));
         sb.append(" рука:").append(describeItem(greg.getMainHandItem()));
-        sb.append(" уИгрока:").append(describeItem(player.getMainHandItem()));
+        String equipped = greg.describeEquippedForAi();
+        if (!equipped.isEmpty()) {
+            sb.append(" надето:").append(equipped);
+        }
+        sb.append(" уИгрока:").append(GregItemCatalog.describeHandsForAi(player));
+        String pickedRecent = greg.getRecentPickupSummary();
+        if (!pickedRecent.isEmpty()) {
+            sb.append(" подобрал:").append(pickedRecent);
+        }
+        String structLabel = greg.getActiveStructureLabel();
+        if (!structLabel.isEmpty()) {
+            sb.append(" место:").append(structLabel);
+        }
+        String song = greg.getNearbyJukeboxSong();
+        if (!song.isEmpty()) {
+            sb.append(" музыка:").append(song);
+        }
+        String wps = greg.getWaypointsSummaryForAi();
+        if (!wps.isEmpty()) {
+            sb.append(" метки:").append(wps);
+        }
+        if (player.level() instanceof net.minecraft.server.level.ServerLevel sl) {
+            var raid = sl.getRaidAt(greg.blockPosition());
+            if (raid != null && raid.isActive()) {
+                sb.append(" РЕЙД");
+            }
+        }
+        if (!player.getActiveEffects().isEmpty()) {
+            StringBuilder fx = new StringBuilder();
+            for (var eff : player.getActiveEffects()) {
+                if (!fx.isEmpty()) fx.append(",");
+                fx.append(eff.getEffect().value().getDisplayName().getString());
+            }
+            sb.append(" эффекты:").append(fx);
+        }
         sb.append(" рюк:").append(greg.countOccupiedBackpackSlots()).append("/27");
+        sb.append(" рюкПредм:").append(greg.describeBackpackCompactForAi(6));
+        String memFacts = greg.getMemoryFactsForAi();
+        if (!memFacts.isEmpty()) {
+            sb.append(" память:").append(memFacts);
+        }
         sb.append(" еда:").append(greg.hasSafeFoodInBackpack() ? "да" : "нет");
         sb.append(" кирка:").append(greg.hasPickaxe() ? "да" : "нет");
         sb.append(" топор:").append(greg.hasAxe() ? "да" : "нет");
         sb.append(" удочка:").append(greg.hasFishingRod() ? "да" : "нет");
         sb.append(" мотыга:").append(greg.hasHoe() ? "да" : "нет");
         sb.append(" сундук:").append(greg.getLinkedChestPos() != null ? "да" : "нет");
+        sb.append(" склад:").append(greg.getChestsSummaryForAi());
+        sb.append(" щит:").append(greg.hasShield() ? "да" : "нет");
+        sb.append(" лук:").append(greg.hasRangedWeapon() ? "да" : "нет");
+        sb.append(" стрелы:").append(greg.countArrowsInBackpack());
+        sb.append(" пшеница:").append(greg.countWheatInBackpack());
+        if (greg.isPassenger()) {
+            sb.append(" вЛодке:да");
+        }
+        String ownerAct = greg.getOwnerActivitySummary();
+        if (!ownerAct.isEmpty()) {
+            sb.append(" игрокДелает:").append(ownerAct);
+        }
         sb.append(" печь:").append(greg.getLinkedFurnacePos() != null ? "да" : "нет");
         sb.append(" зона:").append(greg.hasValidBuildZone() ? "да" : "нет");
         sb.append(" дом:").append(greg.hasHomeInCurrentDimension() ? greg.getDistanceToHomeBlocks() + "б" : "нет");

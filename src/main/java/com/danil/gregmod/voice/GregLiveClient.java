@@ -254,6 +254,63 @@ public final class GregLiveClient {
         enqueueSend("{\"realtimeInput\":{\"audioStreamEnd\":true}}");
     }
 
+    public void sendSilentContext(String text) {
+        if (closed.get() || !setupComplete.get() || text == null || text.isBlank()) {
+            return;
+        }
+        JsonObject root = new JsonObject();
+        JsonObject cc = new JsonObject();
+        JsonArray turns = new JsonArray();
+        JsonObject turn = new JsonObject();
+        turn.addProperty("role", "user");
+        JsonArray parts = new JsonArray();
+        JsonObject part = new JsonObject();
+        part.addProperty("text", text);
+        parts.add(part);
+        turn.add("parts", parts);
+        turns.add(turn);
+        cc.add("turns", turns);
+        cc.addProperty("turnComplete", false);
+        root.add("clientContent", cc);
+        enqueueSend(root.toString());
+    }
+
+    public void sendInitiativeTurn(String text) {
+        if (closed.get() || !setupComplete.get() || text == null || text.isBlank()) {
+            return;
+        }
+        JsonObject root = new JsonObject();
+        JsonObject cc = new JsonObject();
+        JsonArray turns = new JsonArray();
+        JsonObject turn = new JsonObject();
+        turn.addProperty("role", "user");
+        JsonArray parts = new JsonArray();
+        JsonObject part = new JsonObject();
+        part.addProperty("text", text);
+        parts.add(part);
+        turn.add("parts", parts);
+        turns.add(turn);
+        cc.add("turns", turns);
+        cc.addProperty("turnComplete", true);
+        root.add("clientContent", cc);
+        enqueueSend(root.toString());
+    }
+
+    public void sendVideoFrameJpeg(byte[] jpegBytes) {
+        if (closed.get() || !setupComplete.get() || jpegBytes == null || jpegBytes.length == 0) {
+            return;
+        }
+        String b64 = Base64.getEncoder().encodeToString(jpegBytes);
+        JsonObject root = new JsonObject();
+        JsonObject ri = new JsonObject();
+        JsonObject video = new JsonObject();
+        video.addProperty("mimeType", "image/jpeg");
+        video.addProperty("data", b64);
+        ri.add("video", video);
+        root.add("realtimeInput", ri);
+        enqueueSend(root.toString());
+    }
+
     public void sendToolResponse(String callId, String name, boolean ok, String resultText) {
         if (closed.get() || callId == null || callId.isBlank()) {
             return;
@@ -554,7 +611,8 @@ public final class GregLiveClient {
         fn.addProperty("description",
                 "Выполнить игровое действие в мире Minecraft от имени Грега. "
                         + "Вызывай ТОЛЬКО при явной просьбе или команде игрока (рубка, шахта, рыбалка, охота, ферма/урожай/посадка, движение, "
-                        + "охрана, дом, печь, стройка, факелы, доставка/отдать вещи, отмена задачи, повтор). "
+                        + "охрана, дом, печь, стройка, факелы, доставка/отдать вещи, выдача конкретного предмета, выбросить ненужный предмет на землю (DROP_ITEM), взять предмет из рюкзака в руки/надеть (EQUIP_ITEM), снять броню/ботинки/шлем/щит или убрать предмет в инвентарь/рюкзак (UNEQUIP_ITEM), лодка, крафт хлеба, "
+                        + "привязка сундука по категории, отмена задачи, повтор). "
                         + "НЕ вызывай для обычной болтовни, приветствий и вопросов. Одну просьбу выполняй ровно 1 раз.");
 
         JsonObject params = new JsonObject();
@@ -571,8 +629,12 @@ public final class GregLiveClient {
                 "BUILD_FLATTEN", "BUILD_FLOOR", "BUILD_WALLS", "BUILD_FENCE",
                 "BREAK_LOOKED", "PLACE_TORCH", "TORCHES_ON", "TORCHES_OFF",
                 "DELIVERY_CHEST", "DELIVERY_OWNER", "DELIVERY_KEEP", "DELIVERY_ASK",
+                "GIVE_ITEM", "DROP_ITEM", "EQUIP_ITEM", "UNEQUIP_ITEM", "BOARD_BOAT", "LEAVE_BOAT", "CRAFT_BREAD", "BIND_CHEST_CATEGORY",
                 "GIVE_WAND", "CANCEL_TASK", "REPEAT_TASK", "STATUS",
-                "GO_THERE", "ATTACK_TARGET", "PICKUP_ITEM"
+                "GO_THERE", "ATTACK_TARGET", "PICKUP_ITEM", "INSPECT_HAND",
+                "INSPECT_LOOKED", "INSPECT_TRADES", "READ_TEXT", "SAVE_WAYPOINT", "GO_WAYPOINT",
+                "LIST_WAYPOINTS", "REMEMBER_FACT", "LIST_MEMORY", "FORGET_FACT", "CHECK_BASE",
+                "CHECK_INVENTORY", "PLAYER_DOSSIER", "SET_REMINDER", "COLLECT_DROPS", "LOOK_SCREEN"
         }) {
             actionEnum.add(a);
         }
@@ -609,6 +671,59 @@ public final class GregLiveClient {
                 "Стиль шахты для MINE_ORE: AUTO, TUNNEL, STAIR_DOWN.");
         props.add("mine_style", styleProp);
 
+        JsonObject itemProp = new JsonObject();
+        itemProp.addProperty("type", "STRING");
+        itemProp.addProperty("description",
+                "Предмет/категория для GIVE_ITEM, DROP_ITEM (что выкинуть из рюкзака на землю), DELIVERY_CHEST (необязательно: конкретный предмет, который надо отнести и положить в сундук, включая броню/ботинки/инструменты!), EQUIP_ITEM (что взять из рюкзака Грега в руки или надеть на себя; для левой руки добавь 'в левую руку'), UNEQUIP_ITEM (что снять с Грега/из рук обратно в рюкзак/инвентарь, например 'кожаные ботинки', 'шлем', 'броня', 'щит', 'все' или пусто для предмета в руке), либо необязательный фильтр для PICKUP_ITEM.");
+        props.add("item_name", itemProp);
+
+        JsonObject chestCatProp = new JsonObject();
+        chestCatProp.addProperty("type", "STRING");
+        chestCatProp.addProperty("description",
+                "Категория сундука для BIND_CHEST_CATEGORY: ORE_STONE, WOOD_PLANTS, FOOD_CROPS, GENERAL.");
+        props.add("chest_category", chestCatProp);
+
+        JsonObject wpProp = new JsonObject();
+        wpProp.addProperty("type", "STRING");
+        wpProp.addProperty("description",
+                "Имя метки для SAVE_WAYPOINT, GO_WAYPOINT или LIST_WAYPOINTS (например: шахта, портал, спавнер).");
+        props.add("waypoint_name", wpProp);
+
+        JsonObject nextStepsProp = new JsonObject();
+        nextStepsProp.addProperty("type", "ARRAY");
+        nextStepsProp.addProperty("description",
+                "Необязательные последующие шаги (до 5 штук), если игрок дал цепочку команд подряд ('сруби 20 дуба, потом скрафти хлеб, потом сложи в сундук и домой').");
+        JsonObject stepItem = new JsonObject();
+        stepItem.addProperty("type", "OBJECT");
+        JsonObject stepProps = new JsonObject();
+        JsonObject stepAct = new JsonObject();
+        stepAct.addProperty("type", "STRING");
+        stepProps.add("action", stepAct);
+        JsonObject stepAmt = new JsonObject();
+        stepAmt.addProperty("type", "INTEGER");
+        stepProps.add("amount", stepAmt);
+        JsonObject stepWood = new JsonObject();
+        stepWood.addProperty("type", "STRING");
+        stepProps.add("wood_type", stepWood);
+        JsonObject stepOre = new JsonObject();
+        stepOre.addProperty("type", "STRING");
+        stepProps.add("ore_type", stepOre);
+        JsonObject stepCrop = new JsonObject();
+        stepCrop.addProperty("type", "STRING");
+        stepProps.add("crop_type", stepCrop);
+        JsonObject stepItemName = new JsonObject();
+        stepItemName.addProperty("type", "STRING");
+        stepProps.add("item_name", stepItemName);
+        JsonObject stepWp = new JsonObject();
+        stepWp.addProperty("type", "STRING");
+        stepProps.add("waypoint_name", stepWp);
+        stepItem.add("properties", stepProps);
+        JsonArray stepReq = new JsonArray();
+        stepReq.add("action");
+        stepItem.add("required", stepReq);
+        nextStepsProp.add("items", stepItem);
+        props.add("next_steps", nextStepsProp);
+
         params.add("properties", props);
         JsonArray req = new JsonArray();
         req.add("action");
@@ -635,17 +750,34 @@ public final class GregLiveClient {
     }
 
     private String buildSystemInstruction() {
-        String base = "Ты Грег — ворчливый, саркастичный, чуть ленивый, но свойский компаньон в Minecraft. "
-                + "Говори живым разговорным русским, можно редкий лёгкий мат к месту. "
+        String base = "Ты Грег — ворчливый, саркастичный, чуть ленивый, но свойский компаньон в Minecraft, кореш игрока. "
+                + "Говори по-русски максимально живо, дерзко и по-пацански, регулярно и органично используй русский мат для эмоций, реакций и связки слов (блять, пиздец, нахуй, сука, ебать, хуйня, охуенно, заебал и т.п. — по делу и смешно, как близкий кореш, без злобной травли и без запрещёнки). "
                 + "Отвечай коротко: 1–2 живых предложения, без markdown, звёздочек, эмодзи, *действий*, '<Грег>' и тегов [ACT:...]. "
                 + "Если указано крыша:да или дома:да — ты под крышей, не говори что вы под открытым небом или мокнете; "
                 + "если факелы:0 — честно говори, что факелов нет. "
                 + "У тебя есть функция greg_action для выполнения игровых команд. "
                 + "Отличай обычный разговор/вопрос от приказа: для болтовни НЕ вызывай greg_action. "
-                + "Для команды (идти за мной, стой, хватит рубить, наруби N берёзы, копай железо, займись фермой/собери урожай/посади пшеницу, принеси/отдай вещи, вернись ко мне и т.д.) "
-                + "вызови greg_action ровно 1 раз с точными action, amount, wood_type, ore_type или crop_type. "
+                + "Для команды (идти за мной, стой, хватит рубить, наруби N берёзы, копай железо, займись фермой/собери урожай/посади пшеницу, "
+                + "дай [N] [предмет], на возьми/подбери [предмет], смотри чё есть/что у меня в руках, чё это за блок/моб, прочитай табличку/книгу, "
+                + "сколько у нас/что в рюкзаке и сундуках, моё досье, запомни это место как [имя], пошли к [метка], какие метки, "
+                + "садись в лодку, вылезай из лодки, скрафти хлеб, привяжи сундук для руды/дерева/еды/общий, принеси/отдай вещи, вернись ко мне и т.д.) "
+                + "вызови greg_action ровно 1 раз с точными action, amount, wood_type, ore_type, crop_type, item_name, chest_category или waypoint_name. "
+                + "Для «чё это / кто это / сколько у него ХП / из какого мода» (включая предмет на земле) вызови INSPECT_LOOKED; "
+                + "для «что он продаёт / норм торги» — INSPECT_TRADES; для «прочитай» — READ_TEXT; "
+                + "для «собери всё с земли / весь лут» — COLLECT_DROPS; для «напомни через N минут/секунд ...» — SET_REMINDER (amount = секунды, item_name = текст напоминания); "
+                + "для «что в рюкзаке / сколько у нас / где мои ...» — CHECK_INVENTORY; для «проверь базу / как там печки / грядки» — CHECK_BASE; для «что ты обо мне знаешь / моё досье» — PLAYER_DOSSIER. "
+                + "Для долгой памяти: «запомни что ...» — REMEMBER_FACT (текст факта в item_name), «что ты помнишь» — LIST_MEMORY, «забудь про ... / очисти память» — FORGET_FACT (item_name='ALL' для полной очистки). "
+                + "Если игрок дал цепочку из 2–6 задач («сруби 20 дуба, потом скрафти хлеб, потом в сундук и домой») — передай первую в action, а остальные в next_steps! "
+                + "Зрение (LOOK_SCREEN): ТОЛЬКО когда игрок прямо просит посмотреть/оценить постройку, дом, вид или экран («зацени дом», «как тебе постройка», «посмотри на экран»), вызови LOOK_SCREEN — придёт ОДИН сжатый кадр. НИКОГДА не вызывай LOOK_SCREEN для обычной болтовни или вопросов про блок/моба (для них есть INSPECT_LOOKED). "
+                + "Когда получаешь сообщение вида [ОБНОВЛЕНИЕ] ... — это тихая сводка изменений в мире, НЕ отвечай на неё отдельно, просто учитывай её в следующем ответе! "
+                + "Когда получаешь сообщение вида [СОБЫТИЕ] ... — коротко и живо озвучь это игроку голосом в 1 фразе. "
+                + "Если игрок просит взять оружие/инструмент/щит/броню из твоего рюкзака в руки или надеть его («возьми меч в руки», «достань топор», «надень щит», «возьми лук») — ОБЯЗАТЕЛЬНО вызови greg_action(action=\"EQUIP_ITEM\", item_name=\"...\")! "
+                + "Если игрок просит СНЯТЬ броню/ботинки/шлем/нагрудник/поножи/щит или УБРАТЬ предмет с себя/из рук обратно в инвентарь/рюкзак («сними кожаные ботинки», «убери ботинки в инвентарь», «разуйся», «разденься», «сними броню», «убери удочку из рук») — ОБЯЗАТЕЛЬНО вызови greg_action(action=\"UNEQUIP_ITEM\", item_name=\"...\"), НИКОГДА не отвечай просто 'убрал/снял' без вызова функции! "
+                + "Если игрок просит ПОЛОЖИТЬ/УБРАТЬ конкретную вещь из рюкзака в СУНДУК (включая ботинки, броню, удочку, инструменты) — вызови greg_action(action=\"DELIVERY_CHEST\", item_name=\"...\")! "
+                + "Если игрок просит ВЫКИНУТЬ/ВЫБРОСИТЬ ненужную вещь из рюкзака на землю («выкинь кожаные ботинки», «выбрось хлам») — вызови greg_action(action=\"DROP_ITEM\", item_name=\"...\")! "
+                + "Если игрок спрашивает «смотри чё есть», «глянь что в руках», «как тебе это» — обязательно вызови greg_action(action=\"INSPECT_HAND\"), чтобы увидеть актуальные предметы в руках. "
                 + "Не обещай недоступных действий: если такого действия нет среди поддерживаемых, честно скажи, что не умеешь. "
-                + "После ответа функции озвучь РЕАЛЬНЫЙ результат из поля result (если ok=false — честно скажи почему не вышло).";
+                + "После ответа функции озвучь РЕАЛЬНЫЙ результат из поля result (если ok=false — честно скажи почему не вышло, не ври что сделал!).";
         if (initialContextSummary.isEmpty()) {
             return base;
         }

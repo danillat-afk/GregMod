@@ -17,6 +17,9 @@ public final class GregVoiceBridge {
         void setPlayerVoiceEnabled(ServerPlayer player, boolean enabled);
         String getVoiceStatusLine(ServerPlayer player);
         int getApproxRemainingLimitPercent();
+        boolean isVoiceInteractionActive(UUID playerId);
+        boolean isVoiceSessionOpen(UUID playerId);
+        boolean trySpeakInitiative(UUID playerId, String eventText);
     }
 
     private static volatile VoiceHooks hooks;
@@ -81,5 +84,21 @@ public final class GregVoiceBridge {
             return -1;
         }
         return h.getApproxRemainingLimitPercent();
+    }
+
+    public static boolean isVoiceInteractionActive(UUID playerId) {
+        VoiceHooks h = hooks;
+        return h != null && playerId != null && h.isVoiceInteractionActive(playerId);
+    }
+
+    public static boolean isVoiceSessionOpen(UUID playerId) {
+        VoiceHooks h = hooks;
+        return h != null && playerId != null && h.isVoiceSessionOpen(playerId);
+    }
+
+    public static boolean trySpeakInitiative(UUID playerId, String eventText) {
+        VoiceHooks h = hooks;
+        return h != null && playerId != null && eventText != null && !eventText.isBlank()
+                && h.trySpeakInitiative(playerId, eventText);
     }
 }

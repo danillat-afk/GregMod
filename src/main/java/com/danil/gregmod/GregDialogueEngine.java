@@ -49,7 +49,8 @@ public class GregDialogueEngine {
         STRIKE_RESOLVED,
         OWNER_CHEATED,
         BRIBED_WITH_FOOD,
-        FISH_JUNK_OR_EMPTY
+        FISH_JUNK_OR_EMPTY,
+        PICKED_UP_ITEM
     }
 
     public record MemoryEvent(EventType type, String detail, long gameTime) {}
@@ -355,6 +356,10 @@ public class GregDialogueEngine {
             case DELIVERING -> "несёт добычу";
             case GO_CONTEXT_POS -> "идёт к указанному месту";
             case PICKUP_ITEM -> "подбирает предмет";
+            case GIVE_ITEM -> "несёт предмет игроку";
+            case BOARD_BOAT -> "идёт к лодке";
+            case CRAFT_BREAD -> "крафтит хлеб у верстака";
+            case COLLECT_DROPS -> "собирает лут с земли";
         };
     }
 
@@ -521,9 +526,62 @@ public class GregDialogueEngine {
                 }
             }
             case CHAT_MEMORY_PLACES -> reply = buildMemoryPlacesReply(greg, cmd.textA());
+            case INSPECT_HAND -> {
+                String fallback = buildInspectHandReply(greg, player);
+                String hint = "игрок показывает в руках: " + GregItemCatalog.describeHandsForAi(player);
+                if (GregAiService.tryReplyAsync(greg, player, rawText, fallback, hint)) {
+                    return;
+                }
+                greg.chatToOwner(player, fallback);
+                return;
+            }
+            case INSPECT_LOOKED -> {
+                GregWorldSense.LookedTargetResult res = GregWorldSense.inspectLookedTarget(greg, player);
+                if (GregAiService.tryReplyAsync(greg, player, rawText, res.chatReply(), res.aiSummary())) {
+                    return;
+                }
+                greg.chatToOwner(player, res.chatReply());
+                return;
+            }
+            case INSPECT_TRADES -> {
+                GregWorldSense.TradeInspectResult res = GregWorldSense.inspectLookedTrades(greg, player);
+                if (res.found() && GregAiService.tryReplyAsync(greg, player, rawText, res.chatReply(), res.aiSummary())) {
+                    return;
+                }
+                greg.chatToOwner(player, res.chatReply());
+                return;
+            }
+            case READ_TEXT -> {
+                GregWorldSense.ReadTextResult res = GregWorldSense.readSignOrBook(greg, player);
+                if (res.found()) {
+                    String hint = "прочитанный текст (" + res.sourceLabel() + "): " + res.text();
+                    if (GregAiService.tryReplyAsync(greg, player, rawText, res.chatReply(), hint)) {
+                        return;
+                    }
+                }
+                greg.chatToOwner(player, res.chatReply());
+                return;
+            }
+            case CHECK_INVENTORY -> {
+                GregWorldSense.StockAuditResult res = GregWorldSense.auditStock(
+                        greg, player, cmd.textA(), "CHEST".equalsIgnoreCase(cmd.textB()));
+                greg.chatToOwner(player, res.chatReply());
+                return;
+            }
+            case PLAYER_DOSSIER -> {
+                GregWorldSense.DossierResult res = GregWorldSense.buildPlayerDossier(player);
+                if (GregAiService.tryReplyAsync(greg, player, rawText, res.chatReply(), res.aiSummary())) {
+                    return;
+                }
+                greg.chatToOwner(player, res.chatReply());
+                return;
+            }
+            case LIST_WAYPOINTS -> {
+                reply = buildWaypointsReply(greg, cmd.textA());
+            }
             case PRONOUN_GO_THERE -> reply = handlePronounGoThere(greg);
             case PRONOUN_ATTACK -> reply = handlePronounAttack(greg, player);
-            case PRONOUN_PICKUP -> reply = handlePronounPickup(greg, player);
+            case PRONOUN_PICKUP -> reply = handlePronounPickup(greg, player, cmd.textA());
             case PRONOUN_CANCEL -> {
                 String task = greg.getLastTaskLabel();
                 greg.clearQueuedTask();
@@ -1066,9 +1124,12 @@ public class GregDialogueEngine {
         }
         greg.setLastOwnerPos(ownerPosNow);
 
-        // Трекинг AFK игрока
+        // Трекинг AFK игрока (во время голосового/текстового разговора не считаем игрока AFK)
         Vec3 afkPos = greg.getAfkCheckPos();
-        if (afkPos != null && ownerPosNow.distanceToSqr(afkPos) < 0.25) {
+        if (greg.isRecentlyTalkingWithOwner()) {
+            greg.setAfkCheckPos(ownerPosNow);
+            greg.resetOwnerAfkTicks();
+        } else if (afkPos != null && ownerPosNow.distanceToSqr(afkPos) < 0.25) {
             greg.addOwnerAfkTicks(40);
         } else {
             greg.setAfkCheckPos(ownerPosNow);
@@ -1085,6 +1146,13 @@ public class GregDialogueEngine {
                 && greg.getRandom().nextFloat() < 0.25f) {
             greg.chatToOwner(owner, GregSpeech.anomalyEmptyHand());
             greg.resetAnomalyCooldown();
+            return;
+        }
+
+        // Не перебиваем живой голосовой разговор фоновыми текстовыми репликами
+        if (greg.isInVoiceConversation()) {
+            greg.setAfkCheckPos(ownerPosNow);
+            greg.resetOwnerAfkTicks();
             return;
         }
 
@@ -1111,7 +1179,7 @@ public class GregDialogueEngine {
         }
 
         // 3. Рутина: AFK (2 мин), почти сломанный инструмент игрока, недосып (фантомы)
-        if (greg.canWarnAfk() && greg.getOwnerAfkTicks() >= 2400) {
+        if (greg.canWarnAfk() && greg.getOwnerAfkTicks() >= 2400 && !greg.isRecentlyTalkingWithOwner()) {
             greg.chatToOwner(owner, GregSpeech.routineAfk());
             greg.resetAfkWarnCooldown();
             return;
@@ -1269,25 +1337,55 @@ public class GregDialogueEngine {
         return best;
     }
 
-    private static String handlePronounPickup(GregEntity greg, ServerPlayer player) {
-        List<ItemEntity> items = greg.level().getEntitiesOfClass(
-                ItemEntity.class,
-                player.getBoundingBox().inflate(12.0),
-                e -> e.isAlive() && !e.getItem().isEmpty()
-        );
-        if (items.isEmpty()) {
-            items = greg.level().getEntitiesOfClass(
-                    ItemEntity.class,
-                    greg.getBoundingBox().inflate(12.0),
-                    e -> e.isAlive() && !e.getItem().isEmpty()
-            );
+    public static String buildInspectHandReply(GregEntity greg, Player player) {
+        greg.getLookControl().setLookAt(player, 30.0f, 30.0f);
+        ItemStack main = player.getMainHandItem();
+        ItemStack off = player.getOffhandItem();
+        if (main.isEmpty() && off.isEmpty()) {
+            return GregSpeech.handEmpty();
         }
-        if (items.isEmpty()) {
-            return GregSpeech.pronounNoItem();
+        ItemStack primary = !main.isEmpty() ? main : off;
+        GregItemCatalog.ItemInfo info = GregItemCatalog.inspect(primary);
+        if (!info.enchantmentsRu().isEmpty()) {
+            return GregSpeech.inspectHandEnchanted(info.describeDetailed());
         }
-        items.sort(Comparator.comparingDouble(greg::distanceToSqr));
-        greg.startPickupItem(items.get(0));
-        return GregSpeech.pronounPickupStart();
+        if (primary.is(Items.SHIELD) && !greg.getOffhandItem().is(Items.SHIELD)) {
+            return GregSpeech.handShieldJealous();
+        }
+        if (primary.is(Items.TNT) || primary.is(Items.TNT_MINECART)) {
+            return GregSpeech.handTnt();
+        }
+        if (primary.is(Items.LAVA_BUCKET)) {
+            return GregSpeech.handLava();
+        }
+        if (primary.is(Items.TOTEM_OF_UNDYING)) {
+            return GregSpeech.handTotem();
+        }
+        if (info.valuable()) {
+            return GregSpeech.inspectHandValuable(info.describeDetailed());
+        }
+        if (info.category() == GregItemCatalog.ItemCategory.FOOD_SAFE) {
+            return GregSpeech.inspectHandFood(info.displayName());
+        }
+        if (info.category() == GregItemCatalog.ItemCategory.FOOD_HARMFUL) {
+            return GregSpeech.inspectHandHarmfulFood(info.displayName());
+        }
+        if (info.category() == GregItemCatalog.ItemCategory.POTION) {
+            return GregSpeech.inspectHandPotion(info.displayName());
+        }
+        if (info.category() == GregItemCatalog.ItemCategory.WEAPON
+                || info.category() == GregItemCatalog.ItemCategory.RANGED
+                || info.category() == GregItemCatalog.ItemCategory.TOOL
+                || info.category() == GregItemCatalog.ItemCategory.SHIELD
+                || info.category() == GregItemCatalog.ItemCategory.ARMOR) {
+            return GregSpeech.inspectHandGear(info.describeDetailed());
+        }
+        return GregSpeech.inspectHandGeneric(info.describeDetailed(), info.category().labelRu());
+    }
+
+    private static String handlePronounPickup(GregEntity greg, ServerPlayer player, String itemQuery) {
+        GregEntity.PickupStartResult res = greg.startPickupDroppedItem(player, itemQuery);
+        return res.replyText();
     }
 
     public static String poiLabelRu(String poiType) {
@@ -1298,6 +1396,39 @@ public class GregDialogueEngine {
             case "BIOME_RARE" -> "редкий биом";
             default -> "метка";
         };
+    }
+
+    public static String buildWaypointsReply(GregEntity greg, String requestedName) {
+        String currentDim = greg.level().dimension().location().toString();
+        if (requestedName != null && !requestedName.isBlank()) {
+            GregEntity.Waypoint wp = greg.findWaypoint(requestedName);
+            if (wp == null) {
+                return GregSpeech.waypointNotFound(requestedName);
+            }
+            if (!wp.dim().equals(currentDim)) {
+                return GregSpeech.waypointOtherDim(wp.name());
+            }
+            BlockPos origin = greg.blockPosition();
+            int dx = wp.pos().getX() - origin.getX();
+            int dz = wp.pos().getZ() - origin.getZ();
+            int dist = (int) Math.round(Math.sqrt(origin.distSqr(wp.pos())));
+            String dir = Math.abs(dx) >= Math.abs(dz)
+                    ? (dx >= 0 ? "на восток" : "на запад")
+                    : (dz >= 0 ? "на юг" : "на север");
+            greg.setContextPos(wp.pos(), wp.dim(), wp.name());
+            return GregSpeech.waypointWhere(wp.name(), dist, dir, wp.pos().getX(), wp.pos().getY(), wp.pos().getZ());
+        }
+        List<GregEntity.Waypoint> list = greg.getNamedWaypoints();
+        if (list.isEmpty()) {
+            return GregSpeech.waypointListEmpty();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            GregEntity.Waypoint wp = list.get(i);
+            if (i > 0) sb.append(", ");
+            sb.append(wp.name()).append(" (").append(wp.pos().getX()).append(" ").append(wp.pos().getY()).append(" ").append(wp.pos().getZ()).append(")");
+        }
+        return GregSpeech.waypointList(sb.toString());
     }
 
     private static String buildMemoryPlacesReply(GregEntity greg, String hint) {
@@ -1335,6 +1466,10 @@ public class GregDialogueEngine {
         if (poiPos != null && poiType != null) {
             if (!sb.isEmpty()) sb.append(" ");
             sb.append(formatMemoryPlace(greg, poiLabelRu(poiType), poiPos, poiDim, currentDim));
+        }
+        if (!greg.getNamedWaypoints().isEmpty()) {
+            if (!sb.isEmpty()) sb.append(" ");
+            sb.append(buildWaypointsReply(greg, null));
         }
         return sb.isEmpty() ? GregSpeech.memoryPlaceNone() : sb.toString();
     }

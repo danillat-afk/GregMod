@@ -3045,6 +3045,9 @@ public class GregSpeech {
                     : "Помню-помню твоё «/" + detail + "», читер хуев.";
             case BRIBED_WITH_FOOD -> "Ладно, подкупил хавчиком — пока добрый.";
             case FISH_JUNK_OR_EMPTY -> "После той рыбалки с одним хламом даже удочку видеть не хочу.";
+            case PICKED_UP_ITEM -> detail.isEmpty()
+                    ? "Я, кстати, недавно с земли лут подобрал."
+                    : "У меня до сих пор в рюкзаке то, что ты кинул (" + detail + ").";
         };
     }
 
@@ -3458,18 +3461,999 @@ public class GregSpeech {
 
     public static String farmBonemeal() { return pick("farmBone", FARM_BONEMEAL); }
 
+    // =========================================================================
+    // ЩИТ И ДАЛЬНИЙ БОЙ (ЛУК / АРБАЛЕТ)
+    // =========================================================================
+
+    private static final String[] SHIELD_BLOCK = {
+            "Поймал в щит! Нехуй по мне шмалять.",
+            "Дзынь! Держись подальше, у меня фанера крепкая.",
+            "Заблокировал. Можешь не благодарить, что я ещё живой.",
+            "Мимо, лох! Щит — вещь охеренная.",
+            "Отбил! Ещё кто-нибудь хочет проверить мой бицепс?",
+            "Нормально прилетело, но доска выдержала."
+    };
+
+    private static final String[] SHIELD_BROKEN = {
+            "Блять, щит разлетелся в щепки! Выдай новый, я голый!",
+            "Всё, пиздец щиту. Теперь я ловлю стрелы лицом.",
+            "Минус щит! У тебя там запасной не завалялся?",
+            "Щиту хана. Придётся теперь отбиваться одним матом."
+    };
+
+    private static final String[] SHIELD_DISABLED = {
+            "Сука, топором по щиту врезали! Рука онемела нахуй!",
+            "Щит выбили! Секунду, отморожу локоть!",
+            "Ай, блять, блок пробили топором! Осторожно!"
+    };
+
+    private static final String[] RANGED_SHOT = {
+            "Получай, блять! Снайпер от бога!",
+            "Полетел подарочек! Лови зубами!",
+            "Щас как в тире разложу, не рыпайся.",
+            "Чпок — и готово. Не лезь под прицел!",
+            "Робин Гуд, ёпта, только в майке-алкоголичке.",
+            "Прямо в жбан! Ну почти."
+    };
+
+    private static final String[] RANGED_NO_ARROWS = {
+            "Стрелы кончились, блять! Я чё, дубинкой луком махать буду?",
+            "В колчане пусто, шеф. Подкинь стрел, а то я тут как идиот.",
+            "Без стрел мой лук — чисто палка с верёвкой.",
+            "Стрел нет! Либо закинь в рюкзак, либо дай нормальный меч."
+    };
+
+    public static String shieldBlock() { return pick("shBlock", SHIELD_BLOCK); }
+    public static String shieldBroken() { return pick("shBroken", SHIELD_BROKEN); }
+    public static String shieldDisabled() { return pick("shDis", SHIELD_DISABLED); }
+    public static String rangedShot() { return pick("rngShot", RANGED_SHOT); }
+    public static String rangedOutOfArrows() { return pick("rngNoArr", RANGED_NO_ARROWS); }
+
+    // =========================================================================
+    // ВЫДАЧА ПРЕДМЕТОВ («ДАЙ ...») И ВЗАИМОВЫРУЧКА
+    // =========================================================================
+
+    private static final String[] GIVE_COMING = {
+            "Несу тебе {item}, лови щас!",
+            "Ладно, держи {item}, иду уже.",
+            "Ща подойду и скину {item}. Не убегай далеко.",
+            "Замётано, тащу {item}. Как курьер, блять."
+    };
+
+    private static final String[] GIVE_DONE = {
+            "Держи {item} ({count} шт.). Надеюсь, не проебёшь.",
+            "Скинул {item}: {count} шт. Всё по-честному.",
+            "На, {item} ({count} шт.). С тебя потом стейк.",
+            "Передал {item} — {count} шт. Пользуйся, босс."
+    };
+
+    private static final String[] GIVE_NOT_FOUND = {
+            "Нету у меня «{item}», блять! Я не волшебный сундук.",
+            "Порылся в рюкзаке — «{item}» там ноль. Сначала добудь или выдай.",
+            "Облом: «{item}» у меня нема. Не смотри на меня так.",
+            "Пусто по «{item}». Всё, что было, сам знаешь где."
+    };
+
+    private static final String[] GIVE_BLOCKED = {
+            "Не могу до тебя добраться, чтобы скинуть шмот. Подойди ближе!",
+            "Застрял по дороге к тебе с вещами. Сам подбеги, не сахарный."
+    };
+
+    private static final String[] MUTUAL_AID_FOOD = {
+            "Ты чё, щас сдохнешь! Жри {item}, быстро!",
+            "Блять, у тебя ХП на донышке! На {item}, поешь, дебил!",
+            "Лови {item}! Я тебя хоронить тут не собираюсь.",
+            "Стоять! У тебя крови почти не осталось — держи {item}!"
+    };
+
+    public static String giveItemComing(String itemName) {
+        return pick("giveCome", GIVE_COMING).replace("{item}", itemName);
+    }
+
+    public static String giveItemDone(String itemName, int count) {
+        return pick("giveDone", GIVE_DONE)
+                .replace("{item}", itemName)
+                .replace("{count}", String.valueOf(count));
+    }
+
+    public static String giveItemNotFound(String itemLabel) {
+        return pick("giveMiss", GIVE_NOT_FOUND).replace("{item}", itemLabel);
+    }
+
+    public static String giveItemBlocked() { return pick("giveBlk", GIVE_BLOCKED); }
+
+    private static final String[] EQUIP_DONE = {
+            "Взял «{item}» в {slot}. Теперь норм?",
+            "Есть, перекинул «{item}» в {slot}. Доволен?",
+            "Держи картинку: «{item}» теперь в {slot}. Куда бить-то?",
+            "Готово, «{item}» у меня в {slot}. Наконец-то нормальный прикид."
+    };
+
+    private static final String[] EQUIP_ALREADY_HELD = {
+            "Да у меня «{item}» уже в руках, глаза протри.",
+            "Так я уже держу «{item}», чё орёшь?",
+            "Он и так у меня на месте — «{item}». Всё ок."
+    };
+
+    private static final String[] EQUIP_NOT_FOUND = {
+            "Порылся в рюкзаке — «{item}» там нет. Сначала выдай.",
+            "Не нашёл «{item}» у себя в сумке. Я ж не из воздуха его достану.",
+            "Пусто по «{item}», нет такого в рюкзаке. Подкинь — возьму."
+    };
+
+    private static final String[] UNEQUIP_DONE = {
+            "Убрал «{item}» обратно в рюкзак. Руки свободны.",
+            "Спрятал «{item}» в сумку. Теперь можно и чаю.",
+            "Готово, кинул «{item}» в рюкзак."
+    };
+
+    private static final String[] UNEQUIP_BACKPACK_FULL = {
+            "Рюкзак забит под завязку, «{item}» некуда убрать!",
+            "Не влазит «{item}» в сумку — разгрузи меня сначала."
+    };
+
+    private static final String[] UNEQUIP_NOTHING = {
+            "У меня там и так пусто, убирать нечего.",
+            "В руке ничего нет, чё я тебе прятать должен?"
+    };
+
+    private static final String[] UNEQUIP_ALREADY_IN_BACKPACK = {
+            "Так «{item}» у меня уже в рюкзаке лежит, на мне его нет.",
+            "Оно и так в сумке — «{item}». Ты куда смотришь?",
+            "Снимать нечего, «{item}» уже давно в рюкзаке валяется."
+    };
+
+    private static final String[] UNEQUIP_NOT_WORN = {
+            "На мне нет «{item}», снимать нечего.",
+            "Пощупал себя — «{item}» на мне вообще нету.",
+            "Облом: «{item}» на мне не надето и в руках нет."
+    };
+
+    private static final String[] UNEQUIP_MULTI_DONE = {
+            "Скинул в рюкзак: {items}. Теперь хоть дышать легче.",
+            "Готово, убрал в сумку: {items}.",
+            "Разделся, доволен? В рюкзак улетело: {items}."
+    };
+
+    private static final String[] UNEQUIP_PARTIAL_FULL = {
+            "Скинул в рюкзак: {items}, а дальше место кончилось — разгрузи меня!",
+            "Успел убрать: {items}. Остальное не влазит, сумка забита."
+    };
+
+    public static String unequipAlreadyInBackpack(String itemName) {
+        return pick("uneqInBp", UNEQUIP_ALREADY_IN_BACKPACK).replace("{item}", itemName);
+    }
+
+    public static String unequipNotWorn(String query) {
+        return pick("uneqNotWorn", UNEQUIP_NOT_WORN).replace("{item}", query);
+    }
+
+    public static String unequipMultipleDone(String summary) {
+        return pick("uneqMulti", UNEQUIP_MULTI_DONE).replace("{items}", summary);
+    }
+
+    public static String unequipPartialBackpackFull(String removedSummary) {
+        return pick("uneqPartFull", UNEQUIP_PARTIAL_FULL).replace("{items}", removedSummary);
+    }
+
+    private static final String[] CHEST_STORE_ITEM_START = {
+            "Ладно, потащил «{item}» в сундук.",
+            "Принял, щас отнесу «{item}» на склад.",
+            "Понял тебя, несу «{item}» в сундук."
+    };
+
+    private static final String[] DROP_ITEM_DONE = {
+            "Выкинул «{item}» ({count} шт.) на землю. Нахрен оно мне надо.",
+            "Всё, сбросил «{item}» ({count} шт.). Сам подбирай, если вдруг передумаешь.",
+            "Полетел «{item}» ({count} шт.) на землю. Сумка аж вздохнула."
+    };
+
+    private static final String[] DROP_ITEM_NOT_FOUND = {
+            "Не нашёл «{item}» ни в рюкзаке, ни на себе — выкидывать нечего.",
+            "Порылся в сумке: «{item}» там нет.",
+            "Пусто по «{item}», скидывать нечего."
+    };
+
+    public static String chestStoreItemStart(String itemLabel) {
+        return pick("chestStoreItem", CHEST_STORE_ITEM_START).replace("{item}", itemLabel);
+    }
+
+    public static String dropItemDone(String itemLabel, int count) {
+        return pick("dropDone", DROP_ITEM_DONE)
+                .replace("{item}", itemLabel)
+                .replace("{count}", String.valueOf(count));
+    }
+
+    public static String dropItemNotFound(String itemLabel) {
+        return pick("dropMiss", DROP_ITEM_NOT_FOUND).replace("{item}", itemLabel);
+    }
+
+    public static String equipDone(String itemName, String slotLabel) {
+        return pick("eqDone", EQUIP_DONE)
+                .replace("{item}", itemName)
+                .replace("{slot}", slotLabel);
+    }
+
+    public static String equipAlreadyHeld(String itemName) {
+        return pick("eqHas", EQUIP_ALREADY_HELD).replace("{item}", itemName);
+    }
+
+    public static String equipNotFound(String query) {
+        return pick("eqMiss", EQUIP_NOT_FOUND).replace("{item}", query);
+    }
+
+    public static String unequipDone(String itemName) {
+        return pick("uneqDone", UNEQUIP_DONE).replace("{item}", itemName);
+    }
+
+    public static String unequipBackpackFull(String itemName) {
+        return pick("uneqFull", UNEQUIP_BACKPACK_FULL).replace("{item}", itemName);
+    }
+
+    public static String unequipNothingHeld() {
+        return pick("uneqEmpty", UNEQUIP_NOTHING);
+    }
+
+    public static String mutualAidFood(String foodName) {
+        return pick("mutAid", MUTUAL_AID_FOOD).replace("{item}", foodName);
+    }
+
+    // =========================================================================
+    // ЖИВОЕ ПОВЕДЕНИЕ И КОММЕНТАРИИ В ПРОСТОЕ
+    // =========================================================================
+
+    private static final String[] IDLE_BUILDING = {
+            "О, опять коробку строишь? Надеюсь, хоть крыша не протечёт.",
+            "Неплохо так лепишь. Я пока тут постою, не буду под ногами мешаться.",
+            "Смотрю я на твою стройку… ну, вроде даже ровно. Почти.",
+            "Архитектор, ёпта. Только дверь не забудь, а то опять стену ломать."
+    };
+
+    private static final String[] IDLE_DIGGING = {
+            "Копай, копай, а я морально поддерживаю. Почти как начальник.",
+            "Ну ты и крот, бро. Чё там ищешь, опять булыжник?",
+            "Земляные работы — классика. Только под себя не копай, гений.",
+            "Красиво долбишь. Если найдёшь алмазы — не забудь поделиться."
+    };
+
+    private static final String[] IDLE_FARMING = {
+            "Агроном на смене! Пшеницу не затопчи только.",
+            "О, грядки! Уважаю — потом будет из чего хлеб крутить.",
+            "Фермерский вайб, кайф. Я пока рядом постою, ворон попугаю.",
+            "Давай, выращивай жратву. Я вечно голодный, если чё."
+    };
+
+    private static final String[] IDLE_PLAYER_STILL = {
+            "Чё встал, как столб? В туалет отошёл или план гениальный думаешь?",
+            "Ты там не завис, бро? Могу пощёлкать пальцами перед носом.",
+            "Стоим, дышим кубическим воздухом. Красота, блять.",
+            "Если ты думаешь, чем заняться — можно и поработать. Или просто тупить."
+    };
+
+    private static final String[] IDLE_COOL_ITEM = {
+            "Ого, блять, {item}! Откуда такая красота? Дай потрогать!",
+            "Нихуя себе ты затарился: {item}. Уважаю, конечно.",
+            "С таким шмотом ({item}) уже можно не бояться даже темноты… почти.",
+            "Смотрю на {item} и завидую молча. Ну, не совсем молча."
+    };
+
+    public static String idleCommentBuilding() { return pick("idleBld", IDLE_BUILDING); }
+    public static String idleCommentDigging() { return pick("idleDig", IDLE_DIGGING); }
+    public static String idleCommentFarming() { return pick("idleFrm", IDLE_FARMING); }
+    public static String idleCommentIdlePlayer() { return pick("idlePly", IDLE_PLAYER_STILL); }
+    public static String idleCommentCoolItem(String itemName) {
+        return pick("idleItem", IDLE_COOL_ITEM).replace("{item}", itemName);
+    }
+
+    // =========================================================================
+    // ЛОДКИ (СТРОГО ПО КОМАНДЕ)
+    // =========================================================================
+
+    private static final String[] BOAT_APPROACHING = {
+            "Ладно, плывём так плывём. Иду к лодке.",
+            "Принял, двигаю к корыту. Только не переверни нас!",
+            "Окей, сейчас залезу. Вёсла не забудь."
+    };
+
+    private static final String[] BOAT_BOARDED = {
+            "Залез! Погнали, капитан, только не в кактусы!",
+            "Я в лодке. Если потонем — я плавать умею, а вот шмот жалко.",
+            "Всё, сижу. Полный вперёд, ёпта!",
+            "Устроился. Вроде не качает… пока."
+    };
+
+    private static final String[] BOAT_ALREADY_IN = {
+            "Бро, я и так в лодке сижу. Глаза открой.",
+            "Уже внутри! Вторую лодку мне не надо."
+    };
+
+    private static final String[] BOAT_NOT_FOUND = {
+            "Не вижу тут никакой лодки рядом. Поставь сначала, умник.",
+            "Лодки рядом нет, блять! Вплавь что ли предлагаешь?",
+            "Пусто. Ни одной лодки в радиусе 20 блоков."
+    };
+
+    private static final String[] BOAT_NO_SPACE = {
+            "В лодке места нет! Я тебе на голову что ли сяду?",
+            "Все места заняты, капитан. Либо вылезай, либо ставь вторую лодку."
+    };
+
+    private static final String[] BOAT_LEFT = {
+            "Фух, земля! Вылез из этого корыта.",
+            "Всё, сошёл на берег. Ноги вроде не затекли.",
+            "Вылез. Теперь можно нормально побегать."
+    };
+
+    private static final String[] BOAT_NOT_IN = {
+            "Я и так не в лодке, на ногах стою.",
+            "Вылезать неоткуда — я уже на земле."
+    };
+
+    private static final String[] BOAT_BLOCKED = {
+            "Не могу дойти до лодки, путь перекрыт. Поставь её поближе!",
+            "К лодке не пролезть. Давай её ближе к берегу."
+    };
+
+    public static String boatApproaching() { return pick("boatGo", BOAT_APPROACHING); }
+    public static String boatBoarded() { return pick("boatIn", BOAT_BOARDED); }
+    public static String boatAlreadyIn() { return pick("boatAlr", BOAT_ALREADY_IN); }
+    public static String boatNotFound() { return pick("boatNo", BOAT_NOT_FOUND); }
+    public static String boatNoSpace() { return pick("boatFull", BOAT_NO_SPACE); }
+    public static String boatLeft() { return pick("boatOut", BOAT_LEFT); }
+    public static String boatNotInBoat() { return pick("boatNotIn", BOAT_NOT_IN); }
+    public static String boatBlocked() { return pick("boatBlk", BOAT_BLOCKED); }
+
+    // =========================================================================
+    // КРАФТ ХЛЕБА ИЗ ПШЕНИЦЫ
+    // =========================================================================
+
+    private static final String[] CRAFT_BREAD_START = {
+            "Ладно, пекарь mode on. Иду к верстаку крутить хлеб!",
+            "Замётано, сейчас напеку батонов из всей пшеницы.",
+            "Понял, топаю к верстаку. Будет свежий хлебушек!"
+    };
+
+    private static final String[] CRAFT_BREAD_DONE = {
+            "Накрутил {count} бух. хлеба! Горячий, почти как у бабушки.",
+            "Готово: {count} шт. хлеба. Пшеница переработана с кайфом.",
+            "Скрафтил {count} хлеба! Не забудь потом сказать спасибо."
+    };
+
+    private static final String[] CRAFT_BREAD_NO_WHEAT = {
+            "Пшеницы меньше трёх штук, блять! Из воздуха я хлеб не слеплю.",
+            "Не из чего печь — закинь хотя бы 3 пшеницы в рюкзак.",
+            "Нет пшеницы — нет батонов. Сначала ферму тряхани."
+    };
+
+    private static final String[] CRAFT_BREAD_NO_TABLE = {
+            "Верстака рядом нет (в радиусе 20 бл.). Поставь, тогда напеку!",
+            "А где верстак? На коленке я хлеб не скручу."
+    };
+
+    private static final String[] CRAFT_BREAD_BLOCKED = {
+            "Не могу дойти до верстака, застрял. Поставь его доступнее!",
+            "Путь к верстаку перекрыт, не пролез."
+    };
+
+    public static String craftBreadStart() { return pick("brStart", CRAFT_BREAD_START); }
+    public static String craftBreadDone(int loaves) {
+        return pick("brDone", CRAFT_BREAD_DONE).replace("{count}", String.valueOf(loaves));
+    }
+    public static String craftBreadNoWheat() { return pick("brNoWh", CRAFT_BREAD_NO_WHEAT); }
+    public static String craftBreadNoTable() { return pick("brNoTb", CRAFT_BREAD_NO_TABLE); }
+    public static String craftBreadBlocked() { return pick("brBlk", CRAFT_BREAD_BLOCKED); }
+
+    // =========================================================================
+    // СОРТИРОВКА ПО НЕСКОЛЬКИМ СУНДУКАМ
+    // =========================================================================
+
+    private static final String[] CHEST_BOUND_CATEGORY = {
+            "Запомнил! Этот сундук теперь под «{cat}». Наконец-то порядок, блять.",
+            "Окей, привязал категорию «{cat}». Буду сюда аккуратно таскать.",
+            "Записал: сюда складываем «{cat}». Почти как настоящий склад!",
+            "Есть! Сундук для «{cat}» готов. Не сломай его только."
+    };
+
+    private static final String[] DELIVER_SORTED_DONE = {
+            "Всё разложил по сундукам, как аптекарь! Нихуя себе я молодец.",
+            "Рассортировал лут по полочкам. Порядок — кайф.",
+            "Разнёс всё по нужным сундукам! Если чё не влезло — скинул в общий."
+    };
+
+    public static String chestBoundCategory(String categoryLabel) {
+        return pick("chCat", CHEST_BOUND_CATEGORY).replace("{cat}", categoryLabel);
+    }
+    public static String deliverSortedDone() { return pick("delSort", DELIVER_SORTED_DONE); }
+
+    // =========================================================================
+    // ОСМОТР РУК ИГРОКА И ПОДБОР ВЫБРОШЕННЫХ ПРЕДМЕТОВ ПО КОМАНДЕ
+    // =========================================================================
+
+    private static final String[] INSPECT_HAND_ENCHANTED = {
+            "Ого, блять, смотри какая цаца: {item}! Не проеби её в лаве.",
+            "Нихуя себе чары — {item}. Уважаю, серьёзная вещь!",
+            "Зачёт! {item}. С такой штукой уже не стыдно и в пещеру."
+    };
+
+    private static final String[] INSPECT_HAND_FOOD = {
+            "Вижу {item}. Если не жалко — поделись, я тоже жрать хочу.",
+            "Ммм, {item}! Аж слюна потекла. Ты мне показать решил или покормить?",
+            "Нормальный перекус: {item}. Только сам не подавись."
+    };
+
+    private static final String[] INSPECT_HAND_HARMFUL_FOOD = {
+            "Фу, блять, убери это — {item}. Сам такую дрянь жуй.",
+            "Ты серьёзно {item} в руках держишь? Не вздумай мне это сунуть.",
+            "Ну и гадость: {item}. Выкинь к херам."
+    };
+
+    private static final String[] INSPECT_HAND_GEAR = {
+            "Вижу в руке: {item}. Неплохая снаряга, работать можно.",
+            "Ага, {item}. Главное — не забудь чинить, пока не треснуло.",
+            "О, {item}! Мне б тоже что-нибудь такое не помешало."
+    };
+
+    private static final String[] INSPECT_HAND_VALUABLE = {
+            "Ебать ты богач — {item}! Не свети этим перед криперами.",
+            "Ого, {item}! Храни как зеницу ока, штука дорогая.",
+            "Ничё себе: {item}. Поделишься или чисто понтануться достал?"
+    };
+
+    private static final String[] INSPECT_HAND_POTION = {
+            "О, {item}. Главное — не перепутай и не бахни в бою не то.",
+            "Вижу зелье: {item}. Только на меня случайно не плесни."
+    };
+
+    private static final String[] INSPECT_HAND_GENERIC = {
+            "Вижу, у тебя в руках {item} ({cat}). Ну, штука полезная… наверно.",
+            "Ага, это {item} ({cat}). И чё ты с этим собираешься делать?",
+            "Смотрю — {item} ({cat}). Прикольно, главное не потеряй."
+    };
+
+    private static final String[] PICKUP_START_NAMED = {
+            "О, вижу {item}! Иду подберу.",
+            "Принял, топаю за {item}.",
+            "Ща заберу {item}, не суетись."
+    };
+
+    private static final String[] PICKUP_NOT_FOUND = {
+            "Я не вижу «{query}» рядом на земле. Кинь поближе, я не ищейка.",
+            "Поискал «{query}» — пусто. Ты точно выкинул?",
+            "Рядом нет «{query}». Проверь, не подобрал ли ты сам обратно."
+    };
+
+    private static final String[] PICKUP_BLOCKED = {
+            "Не могу дотянуться до предмета — путь перекрыт. Кинь ближе!",
+            "Застрял по дороге к луту. Сам подтолкни или кинь рядом."
+    };
+
+    private static final String[] PICKUP_BACKPACK_FULL = {
+            "В рюкзаке места нет, блять! Взял что влезло ({item}), остальное оставил.",
+            "Рюкзак забит под завязку! Не влезло всё по «{item}», разгрузи меня."
+    };
+
+    private static final String[] PICKUP_DONE_FOOD = {
+            "О, {item} ({count} шт.)! Захавал бы прямо щас, но приберегу на чёрный день.",
+            "Подобрал {item} ({count} шт.). Спасибо за паёк, бро!",
+            "Есть! {item} ({count} шт.) в рюкзаке. С голоду не сдохну."
+    };
+
+    private static final String[] PICKUP_DONE_HARMFUL_FOOD = {
+            "Забрал {item}, но есть я эту хуйню не буду. Пусть в рюкзаке лежит.",
+            "Подобрал {item}. Надеюсь, ты мне это не на обед кинул?"
+    };
+
+    private static final String[] PICKUP_DONE_GEAR = {
+            "Взял в рюкзак: {item}. Если надо, сам потом решишь, что надеть.",
+            "Подобрал {item}. Лежит в сумке в целости и сохранности.",
+            "Забрал {item}! Годная вещь, приберу."
+    };
+
+    private static final String[] PICKUP_DONE_VALUABLE = {
+            "Ебать, {item}! Кинул в рюкзак, буду беречь как родное.",
+            "Подобрал {item}. Солидный подгон, уважаю!"
+    };
+
+    private static final String[] PICKUP_DONE_GENERIC = {
+            "Поднял {item} ({count} шт.) — уже в рюкзаке.",
+            "Забрал {item}: {count} шт. Есть, босс!",
+            "Окей, {item} ({count} шт.) у меня."
+    };
+
+    public static String inspectHandEnchanted(String itemDesc) { return pick("ihEnch", INSPECT_HAND_ENCHANTED).replace("{item}", itemDesc); }
+    public static String inspectHandFood(String itemName) { return pick("ihFood", INSPECT_HAND_FOOD).replace("{item}", itemName); }
+    public static String inspectHandHarmfulFood(String itemName) { return pick("ihBadF", INSPECT_HAND_HARMFUL_FOOD).replace("{item}", itemName); }
+    public static String inspectHandGear(String itemDesc) { return pick("ihGear", INSPECT_HAND_GEAR).replace("{item}", itemDesc); }
+    public static String inspectHandValuable(String itemDesc) { return pick("ihVal", INSPECT_HAND_VALUABLE).replace("{item}", itemDesc); }
+    public static String inspectHandPotion(String itemName) { return pick("ihPot", INSPECT_HAND_POTION).replace("{item}", itemName); }
+    public static String inspectHandGeneric(String itemDesc, String catLabel) {
+        return pick("ihGen", INSPECT_HAND_GENERIC).replace("{item}", itemDesc).replace("{cat}", catLabel);
+    }
+
+    public static String pickupItemStartNamed(String itemName) { return pick("pkStart", PICKUP_START_NAMED).replace("{item}", itemName); }
+    public static String pickupItemNotFound(String query) { return pick("pkMiss", PICKUP_NOT_FOUND).replace("{query}", query); }
+    public static String pickupItemBlocked() { return pick("pkBlk", PICKUP_BLOCKED); }
+    public static String pickupItemBackpackFull(String itemName) { return pick("pkFull", PICKUP_BACKPACK_FULL).replace("{item}", itemName); }
+    public static String pickupDoneFood(String itemName, int count) {
+        return pick("pkFood", PICKUP_DONE_FOOD).replace("{item}", itemName).replace("{count}", String.valueOf(count));
+    }
+    public static String pickupDoneHarmfulFood(String itemName) { return pick("pkBadF", PICKUP_DONE_HARMFUL_FOOD).replace("{item}", itemName); }
+    public static String pickupDoneGear(String itemDesc) { return pick("pkGear", PICKUP_DONE_GEAR).replace("{item}", itemDesc); }
+    public static String pickupDoneValuable(String itemDesc) { return pick("pkVal", PICKUP_DONE_VALUABLE).replace("{item}", itemDesc); }
+    public static String pickupDoneGeneric(String itemName, int count) {
+        return pick("pkGen", PICKUP_DONE_GENERIC).replace("{item}", itemName).replace("{count}", String.valueOf(count));
+    }
+
+    // =========================================================================
+    // ОСМОТР БЛОКОВ/МОБОВ, ТАБЛИЧКИ/КНИГИ, МЕТКИ, РЕВИЗИЯ, ДОСЬЕ, СТРУКТУРЫ, МУЗЫКА
+    // =========================================================================
+
+    private static final String[] INSPECT_ENTITY_HOSTILE = {
+            "Это {name} ({hp}/{max} HP). Злая тварь, лучше не лезь без меча.",
+            "Перед нами {name}, здоровья {hp}/{max}. Выглядит так, будто хочет тебя сожрать.",
+            "Вижу: {name} ({hp}/{max} HP). Враждебный хуй, держи дистанцию."
+    };
+
+    private static final String[] INSPECT_ENTITY_PASSIVE = {
+            "Это {name} ({hp}/{max} HP). Вроде мирный, можно не паниковать.",
+            "Смотрю — {name}, ХП {hp}/{max}. Безобидный кадр.",
+            "Ага, {name} ({hp}/{max} HP). Не кусается… надеюсь."
+    };
+
+    private static final String[] INSPECT_BLOCK = {
+            "Это {name}. Если что, ломается {tool}.",
+            "Вижу блок: {name}. Колупать лучше {tool}.",
+            "Ага, {name} — берётся {tool}."
+    };
+
+    private static final String[] INSPECT_GENERIC_OBJECT = {
+            "Это {name}. Ничего сверхъестественного, просто штука в мире.",
+            "Вижу: {name}. Можешь потыкать, если скучно."
+    };
+
+    private static final String[] INSPECT_NOTHING = {
+            "Ты в небо пялишься, бро. Там только облака и твои мечты.",
+            "Никого и ничего в прицеле не вижу. Наведи поточнее."
+    };
+
+    private static final String[] READ_SIGN_TEXT = {
+            "На табличке написано: «{text}». Глубокая мысль, блять.",
+            "Читаю с таблички: «{text}». Ну, хоть без ошибок.",
+            "Там выцарапано: «{text}»."
+    };
+
+    private static final String[] READ_SIGN_EMPTY = {
+            "Табличка пустая, бро. Как твоя голова с утра.",
+            "На этой табличке ни буквы. Зачем ты её вообще поставил?"
+    };
+
+    private static final String[] READ_BOOK_TEXT = {
+            "Читаю «{title}»: {text}",
+            "В книге «{title}» написано: {text}"
+    };
+
+    private static final String[] READ_BOOK_EMPTY = {
+            "Книга пустая, ни одной строчки.",
+            "Открыл, а там белые листы. Экономишь чернила?"
+    };
+
+    private static final String[] READ_NOTHING = {
+            "Не вижу ни таблички в прицеле, ни книги в руках. Чё я тебе читать должен?",
+            "Дай книгу в руку или наведись на табличку, а то я не телепат."
+    };
+
+    private static final String[] WAYPOINT_SAVED = {
+            "Записал метку «{name}» ({x}, {y}, {z}). Не забуду!",
+            "Окей, запомнил точку «{name}» на {x} {y} {z}."
+    };
+
+    private static final String[] WAYPOINT_FULL = {
+            "У меня уже 15 меток забито, голова не резиновая.",
+            "Память под метки полная (максимум 15 точек)."
+    };
+
+    private static final String[] WAYPOINT_NOT_FOUND = {
+            "Не помню метку «{name}». Сначала скажи «запомни это место как {name}».",
+            "Точки «{name}» у меня в записях нет."
+    };
+
+    private static final String[] WAYPOINT_GOING = {
+            "Понял, топаю к метке «{name}»!",
+            "Курс на «{name}», двигаю!"
+    };
+
+    private static final String[] WAYPOINT_OTHER_DIM = {
+            "Метка «{name}» вообще в другом измерении. Туда пешком не дойти.",
+            "«{name}» в другом мире, я туда отсюда не доберусь."
+    };
+
+    private static final String[] WAYPOINT_LIST_EMPTY = {
+            "Я пока ни одной метки не записал. Скажи «запомни это место как …».",
+            "Список меток пуст, как мой кошелёк."
+    };
+
+    private static final String[] INVENTORY_EMPTY = {
+            "В рюкзаке у меня пусто, хоть эхо слушай.",
+            "Шаром покати — 0 полезных вещей в рюкзаке."
+    };
+
+    private static final String[] EFFECT_POISON = {
+            "Блять, ты весь зелёный! Тебя отравили, отойди и поешь!",
+            "Отрава пошла! Не сдохни только прямо передо мной."
+    };
+
+    private static final String[] EFFECT_WITHER = {
+            "Сука, на тебе иссушение! Лечись, пока ХП в ноль не ушло!",
+            "Ты там чернеешь от визера, аккуратнее!"
+    };
+
+    private static final String[] EFFECT_INVIS = {
+            "Блять, ты куда пропал?! Невидимка хуев, аж стрёмно стало.",
+            "Опа, хозяин испарился! Я с пустотой теперь разговариваю?"
+    };
+
+    private static final String[] EFFECT_BLIND = {
+            "Нихуя не видишь, да? Темнота/слепота — держись рядом, выведу.",
+            "Тебя ослепило походу, смотри не шагни в яму."
+    };
+
+    private static final String[] EFFECT_LEVITATION = {
+            "О, блять, ты куда полетел?! Попрощайся с ногами заранее!",
+            "Красиво всплываешь, только падать потом больно будет."
+    };
+
+    private static final String[] EFFECT_HERO = {
+            "Ого, герой деревни! Скидки теперь выпрашивай, ага.",
+            "Почётный житель на связи! Уважаю, конечно."
+    };
+
+    private static final String[] EFFECT_BUFF = {
+            "О, ты под допингом! Давай, разноси всё, пока прёт.",
+            "Хороший бафф! Прямо терминатор, ёпта."
+    };
+
+    private static final String[] RAID_DETECTED = {
+            "Блять, тут РЕЙД начинается! Доставай нормальный меч, будет мясо!",
+            "Слышишь рог? Разбойники лезут, держим оборону!"
+    };
+
+    private static final String[] BOSS_DETECTED = {
+            "ПИЗДЕЦ! Рядом {boss}! Бежим или воюем, командир?!",
+            "Блять, это же {boss}… Надеюсь, у тебя есть план получше, чем сдохнуть."
+    };
+
+    private static final String[] STRUCTURE_ENTERED = {
+            "Опа, мы зашли в «{place}». Уши в остро, хрен знает чё тут водится.",
+            "Нихуя себе, «{place}»! Хороший лут или быстрая смерть — щас узнаем.",
+            "Вышли к структуре: «{place}». Пошли глянем, чё там есть."
+    };
+
+    private static final String[] JUKEBOX_PLAYING = {
+            "О, качает! Играет «{song}». Наконец-то нормальный вайб.",
+            "Зачётный трек («{song}»)! Ща немного пританцую.",
+            "Музычка подъехала: «{song}». Красота, блять!"
+    };
+
+    public static String inspectEntity(String name, int hp, int maxHp, boolean hostile) {
+        return pick(hostile ? "ieHost" : "iePass", hostile ? INSPECT_ENTITY_HOSTILE : INSPECT_ENTITY_PASSIVE)
+                .replace("{name}", name)
+                .replace("{hp}", String.valueOf(hp))
+                .replace("{max}", String.valueOf(maxHp));
+    }
+
+    public static String inspectBlock(String name, String toolHint) {
+        return pick("ieBlk", INSPECT_BLOCK)
+                .replace("{name}", name)
+                .replace("{tool}", toolHint);
+    }
+
+    public static String inspectGenericObject(String name) {
+        return pick("ieGen", INSPECT_GENERIC_OBJECT).replace("{name}", name);
+    }
+
+    public static String inspectNothing() { return pick("ieNone", INSPECT_NOTHING); }
+
+    public static String readSignText(String text) { return pick("rdSign", READ_SIGN_TEXT).replace("{text}", text); }
+    public static String readSignEmpty() { return pick("rdSignE", READ_SIGN_EMPTY); }
+    public static String readBookText(String title, String excerpt) {
+        return pick("rdBook", READ_BOOK_TEXT).replace("{title}", title).replace("{text}", excerpt);
+    }
+    public static String readBookEmpty() { return pick("rdBookE", READ_BOOK_EMPTY); }
+    public static String readNothing() { return pick("rdNone", READ_NOTHING); }
+
+    public static String waypointSaved(String name, int x, int y, int z) {
+        return pick("wpSave", WAYPOINT_SAVED)
+                .replace("{name}", name)
+                .replace("{x}", String.valueOf(x))
+                .replace("{y}", String.valueOf(y))
+                .replace("{z}", String.valueOf(z));
+    }
+    public static String waypointFull() { return pick("wpFull", WAYPOINT_FULL); }
+    public static String waypointNotFound(String name) { return pick("wpMiss", WAYPOINT_NOT_FOUND).replace("{name}", name); }
+    public static String waypointGoing(String name) { return pick("wpGo", WAYPOINT_GOING).replace("{name}", name); }
+    public static String waypointOtherDim(String name) { return pick("wpDim", WAYPOINT_OTHER_DIM).replace("{name}", name); }
+    public static String waypointListEmpty() { return pick("wpEmpty", WAYPOINT_LIST_EMPTY); }
+    public static String waypointList(String formatted) { return "Мои метки: " + formatted; }
+    public static String waypointWhere(String name, int dist, String dir, int x, int y, int z) {
+        return "Метка «" + name + "» — примерно " + dist + " бл. " + dir + " (" + x + ", " + y + ", " + z + ").";
+    }
+
+    public static String inventoryEmpty() { return pick("invEmp", INVENTORY_EMPTY); }
+    public static String inventorySummary(int occupied, String itemsSummary, String chestsNote) {
+        return "В рюкзаке (" + occupied + "/27): " + itemsSummary + "." + (chestsNote == null ? "" : chestsNote);
+    }
+    public static String stockFound(String query, int inBackpack, int inChests, int unloaded) {
+        StringBuilder sb = new StringBuilder("По «").append(query).append("»: ");
+        sb.append("в рюкзаке ").append(inBackpack).append(" шт.");
+        if (inChests > 0) sb.append(", в сундуках ").append(inChests).append(" шт.");
+        if (unloaded > 0) sb.append(" (ещё ").append(unloaded).append(" сунд. далеко)");
+        sb.append(".");
+        return sb.toString();
+    }
+
+    public static String stockFoundWithChests(String query, int inBackpack, String chestBreakdown, int unloaded) {
+        StringBuilder sb = new StringBuilder("По «").append(query).append("»: ");
+        sb.append("в рюкзаке ").append(inBackpack).append(" шт.");
+        if (chestBreakdown != null && !chestBreakdown.isEmpty()) {
+            sb.append(". В сундуках: ").append(chestBreakdown);
+        }
+        if (unloaded > 0) sb.append(" (ещё ").append(unloaded).append(" сунд. далеко)");
+        sb.append(".");
+        return sb.toString();
+    }
+
+    private static final String[] MEMORY_SAVED = {
+            "Записал в котелок: «{fact}». Не забуду.",
+            "Ладно, запомнил: «{fact}». Вбил себе в дневник.",
+            "Принял, сохранил: «{fact}». Память у меня не как у рыбки."
+    };
+
+    private static final String[] MEMORY_ALREADY = {
+            "Я это уже помню: «{fact}». Не повторяй по сто раз.",
+            "Да записано уже: «{fact}»."
+    };
+
+    private static final String[] MEMORY_EMPTY = {
+            "В дневнике пусто, ничего важного ты мне ещё не велел запоминать.",
+            "Пока пусто — скажи «запомни, что ...», тогда запишу."
+    };
+
+    private static final String[] MEMORY_FORGOTTEN = {
+            "Выкинул из головы: «{fact}».",
+            "Всё, забыл про «{fact}»."
+    };
+
+    private static final String[] MEMORY_NOT_FOUND = {
+            "У меня в памяти нет ничего про «{fact}».",
+            "Перерыл дневник — про «{fact}» там пусто."
+    };
+
+    private static final String[] MEMORY_CLEARED = {
+            "Стер весь дневник, голова как новенькая.",
+            "Всё забыл, начинаем с чистого листа."
+    };
+
+    private static final String[] CHAIN_QUEUED = {
+            "Записал цепочку ({count} шага). Погнали по порядку!",
+            "Ого, план на {count} шагов. Принял, делаю по очереди."
+    };
+
+    private static final String[] POTION_HEAL = {
+            "Хуёво было, но я бахнул лечилку из рюкзака — жить буду!",
+            "Чуть не склеил ласты, пришлось выпить зелье лечения."
+    };
+
+    private static final String[] POTION_FIRE_RES = {
+            "Чуть не поджарился! Бахнул огнестойкость из рюкзака.",
+            "Гореть нахуй не охота — выпил зелье огнестойкости."
+    };
+
+    private static final String[] TACTICAL_RETREAT = {
+            "Отхожу за щит, мне щас наваляют! Ща перекушу и вернусь.",
+            "Мало ХП, откатываюсь подхилиться!"
+    };
+
+    private static final String[] BASE_NOTHING = {
+            "Рядом ни печек, ни грядок — проверять особо нечего.",
+            "В радиусе 16 блоков тихо: ни печей, ни огорода."
+    };
+
+    private static final String[] WORLD_LIGHTNING = {
+            "Ебать, прямо рядом ёбнуло! У меня аж усы встали.",
+            "Ого, молния рядом шарахнула! Не стой под деревом, умник."
+    };
+
+    private static final String[] WORLD_JEALOUS_PET = {
+            "О, ты себе «{pet}» приручил? Ну-ну, я, значит, уже не главный кореш?",
+            "Слышь, это ещё чё за «{pet}»? Только не корми его лучше меня!"
+    };
+
+    private static final String[] VISION_LOOKING = {
+            "Щас гляну на твой экран...",
+            "Секунду, открываю глаза..."
+    };
+
+    private static final String[] VISION_COOLDOWN = {
+            "Не части со скриншотами, подожди ещё {sec} сек., а то лимиты сгорят!",
+            "Остынь, глаза ещё от прошлого кадра не отошли — потерпи {sec} сек."
+    };
+
+    private static final String[] VISION_FAILED = {
+            "Чё-то картинка не долетела, не вижу твой экран.",
+            "Глаза заглючили — снимок не снялся. Попробуй ещё раз."
+    };
+
+    public static String memorySaved(String fact) { return pick("memSave", MEMORY_SAVED).replace("{fact}", fact); }
+    public static String memoryAlreadyKnown(String fact) { return pick("memAlr", MEMORY_ALREADY).replace("{fact}", fact); }
+    public static String memoryList(String list) { return "Вот что я помню: " + list + "."; }
+    public static String memoryEmpty() { return pick("memEmpty", MEMORY_EMPTY); }
+    public static String memoryForgotten(String removed) { return pick("memForg", MEMORY_FORGOTTEN).replace("{fact}", removed); }
+    public static String memoryNotFound(String query) { return pick("memMiss", MEMORY_NOT_FOUND).replace("{fact}", query); }
+    public static String memoryCleared() { return pick("memClr", MEMORY_CLEARED); }
+    public static String chainQueued(int count) { return pick("chainQ", CHAIN_QUEUED).replace("{count}", String.valueOf(count)); }
+    public static String potionHealDrank() { return pick("potHeal", POTION_HEAL); }
+    public static String potionFireResDrank() { return pick("potFire", POTION_FIRE_RES); }
+    public static String tacticalRetreat() { return pick("tacRetr", TACTICAL_RETREAT); }
+    public static String baseReport(String report) { return "Сводка по базе: " + report + "."; }
+    public static String baseNothingNearby() { return pick("baseEmpty", BASE_NOTHING); }
+    public static String worldLightning() { return pick("wLight", WORLD_LIGHTNING); }
+    public static String worldJealousPet(String petName) { return pick("wPet", WORLD_JEALOUS_PET).replace("{pet}", petName); }
+    public static String visionLooking() { return pick("visLook", VISION_LOOKING); }
+    public static String visionCooldown(int sec) { return pick("visCd", VISION_COOLDOWN).replace("{sec}", String.valueOf(sec)); }
+    public static String visionFailed() { return pick("visFail", VISION_FAILED); }
+    public static String stockNotFound(String query, int unloaded) {
+        return "По «" + query + "» пусто — ни у меня в рюкзаке, ни в прогруженных сундуках."
+                + (unloaded > 0 ? " (Ещё " + unloaded + " сунд. далеко, не вижу.)" : "");
+    }
+
+    public static String effectPoison() { return pick("efPois", EFFECT_POISON); }
+    public static String effectWither() { return pick("efWith", EFFECT_WITHER); }
+    public static String effectInvisibility() { return pick("efInv", EFFECT_INVIS); }
+    public static String effectBlindDark() { return pick("efBld", EFFECT_BLIND); }
+    public static String effectLevitation() { return pick("efLev", EFFECT_LEVITATION); }
+    public static String effectHero() { return pick("efHero", EFFECT_HERO); }
+    public static String effectBuff() { return pick("efBuf", EFFECT_BUFF); }
+    public static String raidDetected() { return pick("rdRaid", RAID_DETECTED); }
+    public static String bossDetected(String bossName) { return pick("rdBoss", BOSS_DETECTED).replace("{boss}", bossName); }
+    public static String structureEntered(String place) { return pick("stEnt", STRUCTURE_ENTERED).replace("{place}", place); }
+    public static String jukeboxPlaying(String songName) { return pick("jbPlay", JUKEBOX_PLAYING).replace("{song}", songName); }
+
+    // =========================================================================
+    // ПРЕДМЕТ НА ЗЕМЛЕ, АЧИВКИ, ТОРГИ ЖИТЕЛЕЙ, ПРОВОДНИК, НАПОМИНАЛКИ, СБОР ЛУТА
+    // =========================================================================
+
+    private static final String[] INSPECT_DROPPED_ITEM = {
+            "На земле валяется {item} ({cat}). Если надо — скажи «подбери»!",
+            "Вижу, там лежит {item} ({cat}). Чё, уронил или мне оставил?",
+            "Вон {item} ({cat}) на полу. Само брать не буду, только по команде."
+    };
+
+    private static final String[] ADV_TASK = {
+            "О, достижение «{title}»! Ну, нормально, растёшь над собой.",
+            "Засчитали «{title}»! Не зря время убиваем."
+    };
+
+    private static final String[] ADV_GOAL = {
+            "Ого, «{title}»! Вот это уже серьёзная заявка, бро!",
+            "Ничё себе — «{title}»! Наконец-то не стыдно рядом стоять."
+    };
+
+    private static final String[] ADV_CHALLENGE = {
+            "ЕБАТЬ, ТЫ МОНСТР! «{title}»! Уважаю на сто процентов!",
+            "Нихуя себе достижение — «{title}»! За это надо бы стейк влупить!"
+    };
+
+    private static final String[] TRADES_NO_MERCHANT = {
+            "Не вижу тут никакого жителя или торговца. Наведись на него или подойди ближе!",
+            "С кем торговаться-то? Рядом одни блоки."
+    };
+
+    private static final String[] TRADES_EMPTY = {
+            "У «{name}» вообще пусто, ни одного торга. Дармоед, блять.",
+            "«{name}» сейчас без сделок — то ли новичок, то ли зажал."
+    };
+
+    private static final String[] GUIDE_WAIT = {
+            "Эй, тормоз, догоняй! Я тебя тут жду.",
+            "Далеко отстал, бро! Подтягивайся, я тормознул.",
+            "Куда пропал? Подожду тут, не потеряйся!"
+    };
+
+    private static final String[] REMINDER_FULL = {
+            "У меня уже 5 напоминалок висит, голова лопнет!",
+            "Сначала дождись старых напоминалок (лимит 5)."
+    };
+
+    private static final String[] REMINDER_RING = {
+            "НАПОМИНАЛКА, БРО: {text}!",
+            "Динь-динь! Ты просил напомнить: {text}!",
+            "Время вышло, начальник: {text}!"
+    };
+
+    private static final String[] COLLECT_NONE = {
+            "На земле вокруг пусто, собирать нечего.",
+            "Вокруг ни одной шмотки не валяется — чисто!"
+    };
+
+    private static final String[] COLLECT_START = {
+            "Принял, погнал собирать лут ({count} куч.) в рюкзак!",
+            "Окей, сейчас приберу всё с земли ({count} шт./стаков)."
+    };
+
+    private static final String[] COLLECT_DONE = {
+            "Всё собрал! Убрал в рюкзак {count} шт. Порядок, блять.",
+            "Готово, подмёл землю подчистую — {count} шт. у меня в сумке!"
+    };
+
+    private static final String[] COLLECT_FULL = {
+            "Рюкзак забился, блять! Успел подобрать {count} шт., остальное на земле.",
+            "Места больше нет! Взял {count} шт., разгрузи меня."
+    };
+
+    public static String inspectDroppedItem(String itemDesc, String catLabel) {
+        return pick("ieDrop", INSPECT_DROPPED_ITEM).replace("{item}", itemDesc).replace("{cat}", catLabel);
+    }
+
+    public static String advancementTask(String title) { return pick("advT", ADV_TASK).replace("{title}", title); }
+    public static String advancementGoal(String title) { return pick("advG", ADV_GOAL).replace("{title}", title); }
+    public static String advancementChallenge(String title) { return pick("advC", ADV_CHALLENGE).replace("{title}", title); }
+
+    public static String tradesNoMerchant() { return pick("trNo", TRADES_NO_MERCHANT); }
+    public static String tradesEmpty(String name) { return pick("trEmp", TRADES_EMPTY).replace("{name}", name); }
+    public static String tradesReport(String merchantName, String offersText, boolean hasGoodDeal) {
+        String tail = hasGoodDeal
+                ? " Есть годнота, я бы взял!"
+                : " Ну, на любителя, решай сам.";
+        return "Торги у " + merchantName + ": " + offersText + "." + tail;
+    }
+
+    public static String guideWaitForOwner() { return pick("gdWait", GUIDE_WAIT); }
+
+    public static String reminderSet(String timeLabel, String text) {
+        return "Замётано! Напомню через " + timeLabel + ": «" + text + "».";
+    }
+    public static String reminderFull() { return pick("remFull", REMINDER_FULL); }
+    public static String reminderRing(String text) { return pick("remRing", REMINDER_RING).replace("{text}", text); }
+
+    public static String collectDropsNone() { return pick("colNo", COLLECT_NONE); }
+    public static String collectDropsStart(int count) {
+        return pick("colStart", COLLECT_START).replace("{count}", String.valueOf(count));
+    }
+    public static String collectDropsDone(int totalItems) {
+        return pick("colDone", COLLECT_DONE).replace("{count}", String.valueOf(totalItems));
+    }
+    public static String collectDropsFull(int totalItems) {
+        return pick("colFull", COLLECT_FULL).replace("{count}", String.valueOf(totalItems));
+    }
+
+    public static String playerDossier(int deaths, int mobKills, int diamonds, int stone, String walkKm, int playMin) {
+        String roast = deaths >= 10
+                ? "Ты походу любитель поцеловать землю, блять."
+                : (diamonds == 0
+                ? "Алмазов ноль — может, уже в шахту спустимся?"
+                : (mobKills >= 50
+                ? "Нормальная машина, я с тобой не пропаду."
+                : "Ну, пока средненько, есть куда расти."));
+        return "Досье: в мире " + playMin + " мин., прошёл " + walkKm + " км, смертей: " + deaths
+                + ", мобов убил: " + mobKills + ", алм. руды: " + diamonds + ", камня: " + stone + ". " + roast;
+    }
+
     public static String help() {
         return "Пиши в чат прямо без слова «грег»! "
-                + "База: стой, иди, тп, охраняй, статус, статистика, где мы, это дом, домой. "
-                + "Доставка: складывай сюда, приноси мне, оставь у себя, спрашивай. "
+                + "База: стой, иди, тп, охраняй, статус, статистика, моё досье, где мы, это дом, домой (или «пошли домой» — буду ждать!). "
+                + "Зрение и чтение: смотри чё есть (руки), чё это / кто это (блок/моб/дроп), что он продаёт (торги), прочитай (табличка/книга). "
+                + "Вещи и склад: на возьми [предмет], возьми [предмет] в руки / надень [предмет] / сними [броню/ботинки/шлем] / убери [предмет] в инвентарь, положи [предмет] в сундук, выкинь [предмет], собери всё с земли, дай [N] [предмет], что в рюкзаке / сколько у нас [предмет], складывай сюда («сюда складывай руду / дерево / еду / общий сундук»). "
+                + "Метки, память и таймеры: запомни это место как [имя], пошли к [имя], какие метки, запомни что [факт], что ты помнишь, забудь [факт], напомни через N минут/секунд [текст]. "
+                + "База и зрение: проверь базу / как там печки / грядки, где мои [предмет], зацени дом / посмотри на экран (один снимок!). "
                 + "Работы: добудь дерева [N], порыбачь [N], добудь еды / на охоту [N], "
-                + "ферма («займись фермой», «собери урожай», «посади пшеницу»), "
+                + "ферма («займись фермой», «собери урожай», «посади пшеницу»), скрафти хлеб (/greg bread), "
                 + "шахта («погнали в шахту», «пробей туннель», «спускайся вниз», «к алмазам»), "
                 + "переплавь / пожарь (печь). "
+                + "Лодки: садись в лодку, вылезай / слезай с лодки. "
                 + "Свет: ставь факелы / не ставь факелы, поставь факел (прямо сейчас). "
                 + "Стройка и Жезл: дай жезл («Жезл Грега» — пульт, привязка сундука/печи/кровати, Shift+ПКМ — зона), "
                 + "выровняй, сделай пол, построй стены/забор, убери блок. "
-                + "Ещё: 2 задачи («а потом»), отмены («не строй», «не жарь»), выбор «А или Б», монетка, КНБ и болтовня!";
+                + "Ещё: цепочки до 6 задач («потом»), отмены («не строй», «не жарь»), выбор «А или Б», монетка, КНБ и болтовня!";
     }
 
     public static String translateBiome(String path) {

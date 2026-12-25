@@ -7,6 +7,7 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
@@ -40,24 +41,59 @@ import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.HoeItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CropBlock;
+import net.minecraft.world.level.block.NetherWartBlock;
+import net.minecraft.world.level.block.SugarCaneBlock;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class GregMod implements ModInitializer {
 
     public static final String MOD_ID = "gregmod";
     private static volatile GregMod instance;
 
+    private static final long VISION_COOLDOWN_MS = 10_000L;
+    private static final long VISION_TIMEOUT_SEC = 5L;
+    private static final AtomicInteger VISION_REQ_SEQ = new AtomicInteger(1);
+    private static final ConcurrentHashMap<UUID, PendingVision> PENDING_VISION = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<UUID, Long> LAST_VISION_MS = new ConcurrentHashMap<>();
+
+    private record PendingVision(int requestId, CompletableFuture<VisionFrameResult> future) {}
+
+    public record VisionFrameResult(boolean ok, byte[] jpegBytes, String errorText) {}
+
     public record VoiceCommandResult(boolean ok, String resultText) {}
+
+    public record VoiceStep(
+            String action,
+            int amount,
+            String woodType,
+            String oreType,
+            String mineStyle,
+            String cropType,
+            String itemName,
+            String chestCategory,
+            String waypointName
+    ) {}
 
     public static final EntityType<GregEntity> GREG = Registry.register(
             BuiltInRegistries.ENTITY_TYPE,
@@ -86,8 +122,10 @@ public class GregMod implements ModInitializer {
         GregAiService.init();
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-            GregAiService.onPlayerDisconnect(handler.player.getUUID());
-            GregVoiceBridge.onPlayerDisconnect(handler.player.getUUID());
+            UUID pid = handler.player.getUUID();
+            GregAiService.onPlayerDisconnect(pid);
+            GregVoiceBridge.onPlayerDisconnect(pid);
+            clearPendingVision(pid);
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> GregVoiceBridge.onServerStopping());
@@ -95,11 +133,16 @@ public class GregMod implements ModInitializer {
         PayloadTypeRegistry.playS2C().register(GregWandPayloads.WandStateS2C.TYPE, GregWandPayloads.WandStateS2C.CODEC);
         PayloadTypeRegistry.playC2S().register(GregWandPayloads.WandActionC2S.TYPE, GregWandPayloads.WandActionC2S.CODEC);
         PayloadTypeRegistry.playC2S().register(GregVoicePayloads.VoicePttC2S.TYPE, GregVoicePayloads.VoicePttC2S.CODEC);
+        PayloadTypeRegistry.playS2C().register(GregVoicePayloads.VisionRequestS2C.TYPE, GregVoicePayloads.VisionRequestS2C.CODEC);
+        PayloadTypeRegistry.playC2S().register(GregVoicePayloads.VisionFrameC2S.TYPE, GregVoicePayloads.VisionFrameC2S.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(GregWandPayloads.WandActionC2S.TYPE, (payload, context) ->
                 context.server().execute(() -> handleWandAction(context.player(), payload.actionId()))
         );
         ServerPlayNetworking.registerGlobalReceiver(GregVoicePayloads.VoicePttC2S.TYPE, (payload, context) ->
                 context.server().execute(() -> GregVoiceBridge.onPttState(context.player(), payload.active()))
+        );
+        ServerPlayNetworking.registerGlobalReceiver(GregVoicePayloads.VisionFrameC2S.TYPE, (payload, context) ->
+                context.server().execute(() -> handleVisionFrameFromClient(context.player(), payload.requestId(), payload.jpegBytes()))
         );
 
         // Свидетель: игрок поджигает крипера огнивом или огненным шаром рядом с Грегом
@@ -163,12 +206,49 @@ public class GregMod implements ModInitializer {
             }
         });
 
+        // Отслеживание действий игрока (копание / сбор урожая) для комментариев в простое
+        PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) -> {
+            if (world.isClientSide || !(player instanceof ServerPlayer sp)) return;
+            GregEntity greg = findGreg(sp);
+            if (greg == null || greg.distanceToSqr(sp) > 400.0) return;
+            Block b = state.getBlock();
+            if (b instanceof CropBlock || b instanceof NetherWartBlock || b instanceof SugarCaneBlock
+                    || b == Blocks.MELON || b == Blocks.PUMPKIN) {
+                greg.recordOwnerActivity("FARM", pos);
+            } else if (state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.DIRT)
+                    || state.is(BlockTags.SAND) || b == Blocks.GRAVEL
+                    || state.is(BlockTags.COAL_ORES) || state.is(BlockTags.IRON_ORES)
+                    || state.is(BlockTags.COPPER_ORES) || state.is(BlockTags.GOLD_ORES)
+                    || state.is(BlockTags.DIAMOND_ORES) || state.is(BlockTags.REDSTONE_ORES)
+                    || state.is(BlockTags.LAPIS_ORES) || state.is(BlockTags.EMERALD_ORES)) {
+                greg.recordOwnerActivity("DIG", pos);
+            }
+        });
+
         // ПКМ «Жезлом Грега» по блокам и воскрешение «Жетоном Грега»
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
             if (hand != InteractionHand.MAIN_HAND) {
                 return InteractionResult.PASS;
             }
             ItemStack stack = player.getItemInHand(hand);
+
+            if (!world.isClientSide && player instanceof ServerPlayer sp
+                    && !GregEntity.isGregWand(stack) && !stack.isEmpty()) {
+                GregEntity greg = findGreg(sp);
+                if (greg != null && greg.distanceToSqr(sp) <= 400.0) {
+                    Item it = stack.getItem();
+                    boolean isFarmItem = it instanceof HoeItem || it == Items.BONE_MEAL
+                            || it == Items.WHEAT_SEEDS || it == Items.BEETROOT_SEEDS
+                            || it == Items.CARROT || it == Items.POTATO
+                            || it == Items.MELON_SEEDS || it == Items.PUMPKIN_SEEDS
+                            || it == Items.NETHER_WART;
+                    if (isFarmItem) {
+                        greg.recordOwnerActivity("FARM", hitResult.getBlockPos());
+                    } else if (it instanceof BlockItem) {
+                        greg.recordOwnerActivity("BUILD", hitResult.getBlockPos().relative(hitResult.getDirection()));
+                    }
+                }
+            }
 
             if (GregEntity.isGregWand(stack)) {
                 if (world.isClientSide) {
@@ -392,6 +472,21 @@ public class GregMod implements ModInitializer {
                                 new GregCommandParser.ParsedCommand(GregCommandParser.Action.SMELT, 0), true, "");
                         return 1;
                     }))
+                    .then(Commands.literal("bread").executes(ctx -> {
+                        executeAction(ctx.getSource().getPlayerOrException(),
+                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.CRAFT_BREAD, 0), true, "");
+                        return 1;
+                    }))
+                    .then(Commands.literal("boat").executes(ctx -> {
+                        executeAction(ctx.getSource().getPlayerOrException(),
+                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.BOARD_BOAT, 0), true, "");
+                        return 1;
+                    }))
+                    .then(Commands.literal("dismount").executes(ctx -> {
+                        executeAction(ctx.getSource().getPlayerOrException(),
+                                new GregCommandParser.ParsedCommand(GregCommandParser.Action.LEAVE_BOAT, 0), true, "");
+                        return 1;
+                    }))
                     .then(Commands.literal("build")
                             .then(Commands.literal("flatten")
                                     .executes(ctx -> {
@@ -494,12 +589,13 @@ public class GregMod implements ModInitializer {
                     }
                     return;
                 }
+                greg.clearVoiceConversationCooldown();
 
                 // 1. Ответ на вопрос «куда складывать добычу»
                 if (greg.isAwaitingDeliveryChoice()) {
                     GregCommandParser.Action answer = GregCommandParser.parseDeliveryAnswer(raw);
                     if (answer == GregCommandParser.Action.DELIVERY_CHEST) {
-                        if (tryBindLookedChest(sender, greg) || greg.getLinkedChestPos() != null) {
+                        if (tryBindLookedChest(sender, greg) || greg.hasAnyLinkedChest()) {
                             greg.handleDeliveryChoice(sender, GregEntity.DeliveryMode.TO_CHEST);
                         } else {
                             say(sender, GregSpeech.chestNotFound());
@@ -573,6 +669,22 @@ public class GregMod implements ModInitializer {
         GregDialogueEngine.onOwnerCheatCommand(greg, player, cmdName, trimmed);
     }
 
+    public static void onPlayerAdvancement(ServerPlayer player, String advId, String title, String typeName) {
+        if (player == null || title == null || title.isBlank()) return;
+        GregEntity greg = findGreg(player);
+        if (greg == null || !greg.isAlive() || greg.distanceToSqr(player) > 2304.0) return;
+        if (greg.isInVoiceConversation()) return;
+        if (!greg.canCommentAdvancement()) return;
+        greg.resetAdvancementCommentCooldown();
+        greg.openChatSession(400);
+        String msg = switch (typeName == null ? "" : typeName.toUpperCase(Locale.ROOT)) {
+            case "CHALLENGE" -> GregSpeech.advancementChallenge(title);
+            case "GOAL" -> GregSpeech.advancementGoal(title);
+            default -> GregSpeech.advancementTask(title);
+        };
+        sayVoice(player, msg);
+    }
+
     private void summonGreg(ServerPlayer player) {
         ServerLevel level = player.serverLevel();
         GregEntity existing = findGreg(player);
@@ -631,6 +743,7 @@ public class GregMod implements ModInitializer {
                 || cmd.action() == GregCommandParser.Action.FARM
                 || cmd.action() == GregCommandParser.Action.MINE_ORE
                 || cmd.action() == GregCommandParser.Action.SMELT
+                || cmd.action() == GregCommandParser.Action.CRAFT_BREAD
                 || cmd.action() == GregCommandParser.Action.BUILD_AREA
                 || cmd.action() == GregCommandParser.Action.BREAK_LOOKED
                 || cmd.action() == GregCommandParser.Action.GUARD
@@ -656,7 +769,8 @@ public class GregMod implements ModInitializer {
         String queueSuffix = "";
         if (cmd.queuedCommand() != null) {
             greg.setQueuedTask(cmd.queuedCommand());
-            queueSuffix = " " + GregSpeech.queuedTaskAck();
+            int qCount = greg.getTaskQueueSize();
+            queueSuffix = " " + (qCount > 1 ? GregSpeech.chainQueued(qCount + 1) : GregSpeech.queuedTaskAck());
         } else if (cmd.isActionCommand()) {
             greg.clearQueuedTask();
         }
@@ -665,6 +779,9 @@ public class GregMod implements ModInitializer {
         switch (cmd.action()) {
             case TELEPORT -> {
                 greg.clearQueuedTask();
+                if (greg.isPassenger()) {
+                    greg.stopRiding();
+                }
                 greg.teleportTo(player.getX() + 2.0, player.getY(), player.getZ() + 2.0);
                 greg.setMode(GregEntity.Mode.FOLLOW);
                 greg.openChatSession(400);
@@ -715,12 +832,13 @@ public class GregMod implements ModInitializer {
             }
             case GO_HOME -> {
                 greg.openChatSession(400);
-                if (!greg.commandGoHome(player, queueSuffix + shoutSuffix)) {
+                boolean guide = "GUIDE".equalsIgnoreCase(cmd.textA());
+                if (!greg.commandGoHome(player, queueSuffix + shoutSuffix, guide)) {
                     greg.clearQueuedTask();
                     ok = false;
                     if (capture != null) capture.append("Точка дома не задана или в другом измерении.");
                 } else if (capture != null) {
-                    capture.append("Грег пошёл домой.");
+                    capture.append(guide ? "Грег повёл домой (будет ждать, если отстанешь)." : "Грег пошёл домой.");
                 }
             }
             case CHOP_WOOD -> {
@@ -852,12 +970,30 @@ public class GregMod implements ModInitializer {
             case DELIVERY_CHEST -> {
                 greg.openChatSession(400);
                 boolean bound = tryBindLookedChest(player, greg);
-                if (bound || greg.getLinkedChestPos() != null) {
+                String requestedItem = cmd.textA();
+                if (requestedItem != null && !requestedItem.isBlank()) {
+                    if (bound || greg.hasAnyLinkedChest()) {
+                        greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
+                        GregEntity.StoreItemStartResult res = greg.startManualDeliveryItem(
+                                player, GregEntity.DeliveryMode.TO_CHEST, requestedItem);
+                        if (res.started()) {
+                            emitReply(player, GregSpeech.chestStoreItemStart(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                        } else {
+                            ok = false;
+                            emitReply(player, GregSpeech.giveItemNotFound(res.itemLabel()) + shoutSuffix, capture);
+                        }
+                    } else {
+                        greg.clearQueuedTask();
+                        ok = false;
+                        emitReply(player, GregSpeech.chestNotFound() + shoutSuffix, capture);
+                    }
+                } else if (bound || greg.hasAnyLinkedChest()) {
                     greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
                     if (greg.isAwaitingDeliveryChoice()) {
                         greg.handleDeliveryChoice(player, GregEntity.DeliveryMode.TO_CHEST);
                         if (capture != null) capture.append("Режим доставки: сундук.");
                     } else if (!greg.startManualDelivery(player, GregEntity.DeliveryMode.TO_CHEST)) {
+                        if (!bound) ok = false;
                         emitReply(player, (bound ? GregSpeech.chestBound() : GregSpeech.chestNothingToStore()) + queueSuffix + shoutSuffix, capture);
                     } else if (capture != null) {
                         capture.append("Грег пошёл складывать вещи в сундук.");
@@ -867,6 +1003,304 @@ public class GregMod implements ModInitializer {
                     ok = false;
                     emitReply(player, GregSpeech.chestNotFound() + shoutSuffix, capture);
                 }
+            }
+            case DROP_ITEM -> {
+                greg.openChatSession(400);
+                GregEntity.DropItemResult res = greg.dropRequestedItem(player, cmd.textA(), cmd.amount());
+                if (res.dropped()) {
+                    emitReply(player, GregSpeech.dropItemDone(res.itemLabel(), res.count()) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.dropItemNotFound(res.itemLabel()) + shoutSuffix, capture);
+                }
+            }
+            case BIND_CHEST_CATEGORY -> {
+                greg.openChatSession(400);
+                GregEntity.ChestCategory cat = GregEntity.ChestCategory.fromName(cmd.textA());
+                if (tryBindLookedChestCategory(player, greg, cat)) {
+                    greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
+                    emitReply(player, GregSpeech.chestBoundCategory(cat.labelRu()) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    greg.clearQueuedTask();
+                    ok = false;
+                    emitReply(player, GregSpeech.chestNotFound() + shoutSuffix, capture);
+                }
+            }
+            case GIVE_ITEM -> {
+                greg.openChatSession(400);
+                GregEntity.GiveItemResult res = greg.startGiveItem(player, cmd.textA(), cmd.textB(), cmd.amount());
+                if (!res.found()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.giveItemNotFound(res.itemLabel()) + shoutSuffix, capture);
+                } else if (res.deliveredNow()) {
+                    emitReply(player, GregSpeech.giveItemDone(res.itemLabel(), res.count()) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    emitReply(player, GregSpeech.giveItemComing(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                }
+            }
+            case EQUIP_ITEM -> {
+                greg.openChatSession(400);
+                GregEntity.EquipResult res = greg.equipRequestedItem(player, cmd.textA(), cmd.textB());
+                if (res.unequipped()) {
+                    if (res.ok()) {
+                        emitReply(player, GregSpeech.unequipDone(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                    } else if (res.backpackFull()) {
+                        ok = false;
+                        emitReply(player, GregSpeech.unequipBackpackFull(res.itemLabel()) + shoutSuffix, capture);
+                    } else {
+                        ok = false;
+                        emitReply(player, GregSpeech.unequipNothingHeld() + shoutSuffix, capture);
+                    }
+                } else if (res.alreadyHeld()) {
+                    emitReply(player, GregSpeech.equipAlreadyHeld(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                } else if (res.ok()) {
+                    emitReply(player, GregSpeech.equipDone(res.itemLabel(), res.slotLabel()) + queueSuffix + shoutSuffix, capture);
+                } else if (res.backpackFull()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.unequipBackpackFull(res.itemLabel()) + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.equipNotFound(res.itemLabel()) + shoutSuffix, capture);
+                }
+            }
+            case UNEQUIP_ITEM -> {
+                greg.openChatSession(400);
+                GregEntity.UnequipResult res = greg.unequipRequestedItem(player, cmd.textA(), cmd.textB());
+                if (res.ok()) {
+                    if (res.backpackFull()) {
+                        emitReply(player, GregSpeech.unequipPartialBackpackFull(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                    } else if (res.itemLabel().contains(", ")) {
+                        emitReply(player, GregSpeech.unequipMultipleDone(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                    } else {
+                        emitReply(player, GregSpeech.unequipDone(res.itemLabel()) + queueSuffix + shoutSuffix, capture);
+                    }
+                } else if (res.alreadyInBackpack()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.unequipAlreadyInBackpack(res.itemLabel()) + shoutSuffix, capture);
+                } else if (res.backpackFull()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.unequipBackpackFull(res.itemLabel()) + shoutSuffix, capture);
+                } else if (res.itemLabel().isEmpty()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.unequipNothingHeld() + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.unequipNotWorn(res.itemLabel()) + shoutSuffix, capture);
+                }
+            }
+            case BOARD_BOAT -> {
+                greg.openChatSession(400);
+                GregEntity.BoardBoatResult res = greg.startBoardBoat(player);
+                switch (res) {
+                    case MOUNTED -> emitReply(player, GregSpeech.boatBoarded() + shoutSuffix, capture);
+                    case APPROACHING -> emitReply(player, GregSpeech.boatApproaching() + shoutSuffix, capture);
+                    case ALREADY_IN -> emitReply(player, GregSpeech.boatAlreadyIn() + shoutSuffix, capture);
+                    case NO_BOAT -> {
+                        ok = false;
+                        emitReply(player, GregSpeech.boatNotFound() + shoutSuffix, capture);
+                    }
+                    case NO_SPACE -> {
+                        ok = false;
+                        emitReply(player, GregSpeech.boatNoSpace() + shoutSuffix, capture);
+                    }
+                }
+            }
+            case LEAVE_BOAT -> {
+                greg.openChatSession(400);
+                if (greg.leaveBoat(player)) {
+                    emitReply(player, GregSpeech.boatLeft() + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.boatNotInBoat() + shoutSuffix, capture);
+                }
+            }
+            case CRAFT_BREAD -> {
+                greg.openChatSession(400);
+                GregEntity.CraftBreadResult res = greg.startCraftBread(player);
+                switch (res) {
+                    case STARTED -> emitReply(player, GregSpeech.craftBreadStart() + queueSuffix + shoutSuffix, capture);
+                    case NO_WHEAT -> {
+                        greg.clearQueuedTask();
+                        ok = false;
+                        emitReply(player, GregSpeech.craftBreadNoWheat() + shoutSuffix, capture);
+                    }
+                    case NO_TABLE -> {
+                        greg.clearQueuedTask();
+                        ok = false;
+                        emitReply(player, GregSpeech.craftBreadNoTable() + shoutSuffix, capture);
+                    }
+                }
+            }
+            case INSPECT_HAND -> {
+                greg.openChatSession(400);
+                greg.getLookControl().setLookAt(player, 30.0f, 30.0f);
+                if (capture != null) {
+                    capture.append("В руках у игрока сейчас: ").append(GregItemCatalog.describeHandsForAi(player));
+                } else {
+                    GregDialogueEngine.handleCommandChat(greg, player, cmd, rawText);
+                }
+            }
+            case INSPECT_LOOKED -> {
+                greg.openChatSession(400);
+                if (capture != null) {
+                    GregWorldSense.LookedTargetResult res = GregWorldSense.inspectLookedTarget(greg, player);
+                    ok = res.found();
+                    capture.append(res.aiSummary());
+                } else {
+                    GregDialogueEngine.handleCommandChat(greg, player, cmd, rawText);
+                }
+            }
+            case INSPECT_TRADES -> {
+                greg.openChatSession(400);
+                if (capture != null) {
+                    GregWorldSense.TradeInspectResult res = GregWorldSense.inspectLookedTrades(greg, player);
+                    ok = res.found();
+                    capture.append(res.aiSummary());
+                } else {
+                    GregDialogueEngine.handleCommandChat(greg, player, cmd, rawText);
+                }
+            }
+            case SET_REMINDER -> {
+                greg.openChatSession(400);
+                int sec = Math.max(5, Math.min(3600, cmd.amount() > 0 ? cmd.amount() : 60));
+                String note = (cmd.textA() == null || cmd.textA().isBlank()) ? "время вышло" : cmd.textA().trim();
+                if (greg.addReminder(sec, note)) {
+                    String label = (sec >= 60 && sec % 60 == 0) ? ((sec / 60) + " мин.") : (sec + " сек.");
+                    emitReply(player, GregSpeech.reminderSet(label, note) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.reminderFull() + shoutSuffix, capture);
+                }
+            }
+            case COLLECT_DROPS -> {
+                greg.openChatSession(400);
+                int found = greg.startCollectDrops(player);
+                if (found > 0) {
+                    emitReply(player, GregSpeech.collectDropsStart(found) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.collectDropsNone() + shoutSuffix, capture);
+                }
+            }
+            case READ_TEXT -> {
+                greg.openChatSession(400);
+                if (capture != null) {
+                    GregWorldSense.ReadTextResult res = GregWorldSense.readSignOrBook(greg, player);
+                    ok = res.found();
+                    capture.append(res.found()
+                            ? ("Источник: " + res.sourceLabel() + ". Текст: " + res.text())
+                            : res.chatReply());
+                } else {
+                    GregDialogueEngine.handleCommandChat(greg, player, cmd, rawText);
+                }
+            }
+            case CHECK_INVENTORY -> {
+                greg.openChatSession(400);
+                GregWorldSense.StockAuditResult res = GregWorldSense.auditStock(
+                        greg, player, cmd.textA(), "CHEST".equalsIgnoreCase(cmd.textB()));
+                emitReply(player, res.chatReply(), capture);
+            }
+            case PLAYER_DOSSIER -> {
+                greg.openChatSession(400);
+                if (capture != null) {
+                    GregWorldSense.DossierResult res = GregWorldSense.buildPlayerDossier(player);
+                    capture.append(res.aiSummary());
+                } else {
+                    GregDialogueEngine.handleCommandChat(greg, player, cmd, rawText);
+                }
+            }
+            case SAVE_WAYPOINT -> {
+                greg.openChatSession(400);
+                String wpName = cmd.textA() == null ? "" : cmd.textA().trim();
+                BlockPos pos = player.blockPosition();
+                String dim = player.level().dimension().location().toString();
+                if (wpName.isEmpty()) {
+                    ok = false;
+                    emitReply(player, GregSpeech.waypointNotFound("без имени"), capture);
+                } else if (greg.saveWaypoint(wpName, pos, dim)) {
+                    greg.setContextPos(pos, dim, wpName);
+                    emitReply(player, GregSpeech.waypointSaved(wpName, pos.getX(), pos.getY(), pos.getZ()) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.waypointFull() + shoutSuffix, capture);
+                }
+            }
+            case GO_WAYPOINT -> {
+                greg.openChatSession(400);
+                String wpName = cmd.textA() == null ? "" : cmd.textA().trim();
+                GregEntity.Waypoint wp = greg.findWaypoint(wpName);
+                String currentDim = player.level().dimension().location().toString();
+                if (wp == null) {
+                    greg.clearQueuedTask();
+                    ok = false;
+                    emitReply(player, GregSpeech.waypointNotFound(wpName) + shoutSuffix, capture);
+                } else if (!wp.dim().equals(currentDim)) {
+                    greg.clearQueuedTask();
+                    ok = false;
+                    emitReply(player, GregSpeech.waypointOtherDim(wp.name()) + shoutSuffix, capture);
+                } else {
+                    greg.setContextPos(wp.pos(), wp.dim(), wp.name());
+                    greg.startGoContextPos(wp.pos(), true);
+                    emitReply(player, GregSpeech.waypointGoing(wp.name()) + queueSuffix + shoutSuffix, capture);
+                }
+            }
+            case LIST_WAYPOINTS -> {
+                greg.openChatSession(400);
+                emitReply(player, GregDialogueEngine.buildWaypointsReply(greg, cmd.textA()), capture);
+            }
+            case CHECK_BASE -> {
+                greg.openChatSession(400);
+                GregWorldSense.BaseReportResult res = GregWorldSense.inspectBaseState(greg, player);
+                emitReply(player, res.chatReply() + shoutSuffix, capture);
+            }
+            case REMEMBER_FACT -> {
+                greg.openChatSession(400);
+                String fact = cmd.textA() == null ? "" : cmd.textA().trim();
+                int st = greg.rememberFact(fact);
+                if (st > 0) {
+                    emitReply(player, GregSpeech.memorySaved(fact) + queueSuffix + shoutSuffix, capture);
+                } else if (st == 0) {
+                    emitReply(player, GregSpeech.memoryAlreadyKnown(fact) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.memoryEmpty() + shoutSuffix, capture);
+                }
+            }
+            case LIST_MEMORY -> {
+                greg.openChatSession(400);
+                List<String> facts = greg.getMemoryFacts();
+                if (facts.isEmpty()) {
+                    emitReply(player, GregSpeech.memoryEmpty() + shoutSuffix, capture);
+                } else {
+                    emitReply(player, GregSpeech.memoryList(String.join("; ", facts)) + shoutSuffix, capture);
+                }
+            }
+            case FORGET_FACT -> {
+                greg.openChatSession(400);
+                String q = cmd.textA() == null ? "" : cmd.textA().trim();
+                String removed = greg.forgetFact(q);
+                if ("ALL".equals(removed)) {
+                    emitReply(player, GregSpeech.memoryCleared() + queueSuffix + shoutSuffix, capture);
+                } else if (removed != null) {
+                    emitReply(player, GregSpeech.memoryForgotten(removed) + queueSuffix + shoutSuffix, capture);
+                } else {
+                    ok = false;
+                    emitReply(player, GregSpeech.memoryNotFound(q) + shoutSuffix, capture);
+                }
+            }
+            case LOOK_SCREEN -> {
+                greg.openChatSession(400);
+                if (capture != null) {
+                    capture.append("Для зрения используй голосовой запрос LOOK_SCREEN.");
+                } else {
+                    triggerVisionChat(player, greg, rawText);
+                }
+            }
+            case PRONOUN_PICKUP -> {
+                greg.openChatSession(400);
+                GregEntity.PickupStartResult res = greg.startPickupDroppedItem(player, cmd.textA());
+                ok = res.found();
+                emitReply(player, res.replyText() + queueSuffix + shoutSuffix, capture);
             }
             case DELIVERY_OWNER -> {
                 greg.openChatSession(400);
@@ -925,7 +1359,11 @@ public class GregMod implements ModInitializer {
             String woodType,
             String oreType,
             String mineStyle,
-            String cropType
+            String cropType,
+            String itemName,
+            String chestCategory,
+            String waypointName,
+            List<VoiceStep> nextSteps
     ) {
         GregMod mod = instance;
         if (mod == null || player == null) {
@@ -957,7 +1395,54 @@ public class GregMod implements ModInitializer {
             return new VoiceCommandResult(ok, cap.toString().trim());
         }
 
-        GregCommandParser.ParsedCommand cmd = switch (act) {
+        GregCommandParser.ParsedCommand cmd = buildVoiceParsedCommand(
+                act, amount, woodType, oreType, mineStyle, cropType, itemName, chestCategory, waypointName);
+
+        if (cmd == null) {
+            return new VoiceCommandResult(false, "Неизвестное или недоступное действие: " + act);
+        }
+
+        if (nextSteps != null && !nextSteps.isEmpty()) {
+            GregCommandParser.ParsedCommand tail = null;
+            for (int i = nextSteps.size() - 1; i >= 0; i--) {
+                VoiceStep st = nextSteps.get(i);
+                if (st == null || st.action() == null) continue;
+                String sAct = st.action().trim().toUpperCase(Locale.ROOT);
+                GregCommandParser.ParsedCommand sc = buildVoiceParsedCommand(
+                        sAct, st.amount(), st.woodType(), st.oreType(), st.mineStyle(),
+                        st.cropType(), st.itemName(), st.chestCategory(), st.waypointName());
+                if (sc != null && sc.isActionCommand()) {
+                    tail = new GregCommandParser.ParsedCommand(sc.action(), sc.amount(), sc.textA(), sc.textB(), tail);
+                }
+            }
+            if (tail != null) {
+                cmd = new GregCommandParser.ParsedCommand(cmd.action(), cmd.amount(), cmd.textA(), cmd.textB(), tail);
+            }
+        }
+
+        StringBuilder cap = new StringBuilder();
+        boolean ok = mod.executeActionInternal(player, cmd, false, "", cap);
+        String msg = cap.toString().trim();
+        if (msg.isEmpty()) {
+            msg = ok
+                    ? ("Готово, режим: " + GregDialogueEngine.describeModeRu(greg.getMode()))
+                    : "Не удалось выполнить действие.";
+        }
+        return new VoiceCommandResult(ok, msg);
+    }
+
+    private static GregCommandParser.ParsedCommand buildVoiceParsedCommand(
+            String act,
+            int amount,
+            String woodType,
+            String oreType,
+            String mineStyle,
+            String cropType,
+            String itemName,
+            String chestCategory,
+            String waypointName
+    ) {
+        return switch (act) {
             case "FOLLOW" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.FOLLOW, 0);
             case "STAY" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.STAY, 0);
             case "GUARD" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.GUARD, 0);
@@ -1016,31 +1501,180 @@ public class GregMod implements ModInitializer {
             case "PLACE_TORCH" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PLACE_TORCH, 0);
             case "TORCHES_ON" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.TORCHES_ON, 0);
             case "TORCHES_OFF" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.TORCHES_OFF, 0);
-            case "DELIVERY_CHEST" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.DELIVERY_CHEST, 0);
+            case "DELIVERY_CHEST" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.DELIVERY_CHEST, 0,
+                    (itemName == null || itemName.isBlank()) ? null : itemName.trim(), null);
+            case "DROP_ITEM" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.DROP_ITEM,
+                    amount > 0 ? clampInt(amount, 1, 512) : 0,
+                    (itemName == null || itemName.isBlank()) ? null : itemName.trim(), null);
             case "DELIVERY_OWNER" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.DELIVERY_OWNER, 0);
             case "DELIVERY_KEEP" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.DELIVERY_KEEP, 0);
             case "DELIVERY_ASK" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.DELIVERY_ASK, 0);
             case "GIVE_WAND" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.GIVE_WAND, 0);
+            case "GIVE_ITEM" -> {
+                String rawItem = itemName == null ? "" : itemName.trim();
+                String key = normalizeVoiceGiveItemKey(rawItem);
+                if (key == null) {
+                    yield new GregCommandParser.ParsedCommand(GregCommandParser.Action.GIVE_ITEM,
+                            amount > 0 ? clampInt(amount, 1, 512) : 0, "CUSTOM", rawItem);
+                }
+                yield new GregCommandParser.ParsedCommand(GregCommandParser.Action.GIVE_ITEM,
+                        amount > 0 ? clampInt(amount, 1, 512) : 0, key, rawItem);
+            }
+            case "EQUIP_ITEM" -> {
+                String rawItem = itemName == null ? "" : itemName.trim();
+                String low = rawItem.toLowerCase(java.util.Locale.ROOT).replace('ё', 'е');
+                if (low.equals("unequip") || low.startsWith("убери ") || low.startsWith("сними ")
+                        || low.startsWith("спрячь ") || low.equals("убери") || low.equals("сними") || low.equals("спрячь")) {
+                    yield buildVoiceUnequipCommand(rawItem);
+                }
+                String slotHint = (low.contains("offhand") || low.contains("лев") || low.contains("втор")) ? "OFFHAND" : "MAINHAND";
+                String cleaned = rawItem
+                        .replaceAll("(?i)(?:in\\s+offhand|offhand|в\\s+левую\\s+руку|во\\s+вторую\\s+руку|в\\s+правую\\s+руку|в\\s+руки|в\\s+руку|в\\s+левую)", " ")
+                        .replaceAll("\\s+", " ")
+                        .trim();
+                yield new GregCommandParser.ParsedCommand(GregCommandParser.Action.EQUIP_ITEM, 0,
+                        cleaned.isEmpty() ? rawItem : cleaned, slotHint);
+            }
+            case "UNEQUIP_ITEM" -> buildVoiceUnequipCommand(itemName);
+            case "BOARD_BOAT" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.BOARD_BOAT, 0);
+            case "LEAVE_BOAT" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.LEAVE_BOAT, 0);
+            case "CRAFT_BREAD" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.CRAFT_BREAD, 0);
+            case "BIND_CHEST_CATEGORY" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.BIND_CHEST_CATEGORY, 0, normalizeVoiceChestCategory(chestCategory), null
+            );
             case "STATUS" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.STATUS, 0);
             case "GO_THERE" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PRONOUN_GO_THERE, 0);
             case "ATTACK_TARGET" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PRONOUN_ATTACK, 0);
-            case "PICKUP_ITEM" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PRONOUN_PICKUP, 0);
+            case "INSPECT_HAND" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.INSPECT_HAND, 0);
+            case "INSPECT_LOOKED" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.INSPECT_LOOKED, 0);
+            case "INSPECT_TRADES" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.INSPECT_TRADES, 0);
+            case "SET_REMINDER" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.SET_REMINDER,
+                    clampInt(amount > 0 ? amount : 60, 5, 3600),
+                    (itemName == null || itemName.isBlank()) ? "время вышло" : itemName.trim(),
+                    null
+            );
+            case "COLLECT_DROPS" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.COLLECT_DROPS, 0);
+            case "READ_TEXT" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.READ_TEXT, 0);
+            case "CHECK_INVENTORY" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.CHECK_INVENTORY, 0,
+                    (itemName == null || itemName.isBlank()) ? null : itemName.trim(),
+                    "ALL"
+            );
+            case "PLAYER_DOSSIER" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PLAYER_DOSSIER, 0);
+            case "SAVE_WAYPOINT" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.SAVE_WAYPOINT, 0,
+                    (waypointName == null || waypointName.isBlank()) ? itemName : waypointName.trim(), null
+            );
+            case "GO_WAYPOINT" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.GO_WAYPOINT, 0,
+                    (waypointName == null || waypointName.isBlank()) ? itemName : waypointName.trim(), null
+            );
+            case "LIST_WAYPOINTS" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.LIST_WAYPOINTS, 0,
+                    (waypointName == null || waypointName.isBlank()) ? null : waypointName.trim(), null
+            );
+            case "CHECK_BASE" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.CHECK_BASE, 0);
+            case "REMEMBER_FACT" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.REMEMBER_FACT, 0,
+                    (itemName == null || itemName.isBlank()) ? waypointName : itemName.trim(), null
+            );
+            case "LIST_MEMORY" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.LIST_MEMORY, 0);
+            case "FORGET_FACT" -> new GregCommandParser.ParsedCommand(
+                    GregCommandParser.Action.FORGET_FACT, 0,
+                    (itemName == null || itemName.isBlank()) ? "ALL" : itemName.trim(), null
+            );
+            case "PICKUP_ITEM" -> new GregCommandParser.ParsedCommand(GregCommandParser.Action.PRONOUN_PICKUP, 0,
+                    (itemName == null || itemName.isBlank()) ? null : itemName.trim(), null);
             default -> null;
         };
+    }
 
-        if (cmd == null) {
-            return new VoiceCommandResult(false, "Неизвестное или недоступное действие: " + act);
+    public static CompletableFuture<VisionFrameResult> requestPlayerVisionFrameAsync(ServerPlayer player) {
+        if (player == null) {
+            return CompletableFuture.completedFuture(new VisionFrameResult(false, new byte[0], "Игрок не найден."));
         }
+        UUID pid = player.getUUID();
+        long now = System.currentTimeMillis();
+        Long lastMs = LAST_VISION_MS.get(pid);
+        if (lastMs != null && (now - lastMs) < VISION_COOLDOWN_MS) {
+            int waitSec = (int) Math.max(1, Math.ceil((VISION_COOLDOWN_MS - (now - lastMs)) / 1000.0));
+            return CompletableFuture.completedFuture(new VisionFrameResult(false, new byte[0], GregSpeech.visionCooldown(waitSec)));
+        }
+        if (!ServerPlayNetworking.canSend(player, GregVoicePayloads.VisionRequestS2C.TYPE)) {
+            return CompletableFuture.completedFuture(new VisionFrameResult(false, new byte[0], GregSpeech.visionFailed()));
+        }
+        if (PENDING_VISION.containsKey(pid)) {
+            return CompletableFuture.completedFuture(new VisionFrameResult(false, new byte[0], "Уже жду снимок экрана, не части."));
+        }
+        int reqId = VISION_REQ_SEQ.getAndIncrement();
+        CompletableFuture<VisionFrameResult> future = new CompletableFuture<>();
+        PendingVision pv = new PendingVision(reqId, future);
+        PENDING_VISION.put(pid, pv);
+        LAST_VISION_MS.put(pid, now);
+        future.orTimeout(VISION_TIMEOUT_SEC, TimeUnit.SECONDS).whenComplete((r, err) -> {
+            PENDING_VISION.remove(pid, pv);
+            if (err != null && !future.isDone()) {
+                future.complete(new VisionFrameResult(false, new byte[0], GregSpeech.visionFailed()));
+            }
+        });
+        ServerPlayNetworking.send(player, new GregVoicePayloads.VisionRequestS2C(reqId));
+        return future;
+    }
 
-        StringBuilder cap = new StringBuilder();
-        boolean ok = mod.executeActionInternal(player, cmd, false, "", cap);
-        String msg = cap.toString().trim();
-        if (msg.isEmpty()) {
-            msg = ok
-                    ? ("Готово, режим: " + GregDialogueEngine.describeModeRu(greg.getMode()))
-                    : "Не удалось выполнить действие.";
+    public static void triggerVisionChat(ServerPlayer player, GregEntity greg, String rawMessage) {
+        if (player == null || greg == null) return;
+        CompletableFuture<VisionFrameResult> fut = requestPlayerVisionFrameAsync(player);
+        if (fut.isDone()) {
+            VisionFrameResult immediate = fut.getNow(null);
+            if (immediate != null && !immediate.ok()) {
+                sayVoice(player, immediate.errorText());
+                return;
+            }
         }
-        return new VoiceCommandResult(ok, msg);
+        sayVoice(player, GregSpeech.visionLooking());
+        var server = player.getServer();
+        UUID pid = player.getUUID();
+        fut.whenComplete((vr, err) -> {
+            if (server == null) return;
+            server.execute(() -> {
+                ServerPlayer live = server.getPlayerList().getPlayer(pid);
+                if (live == null) return;
+                GregEntity liveGreg = findGreg(live);
+                if (liveGreg == null) return;
+                if (err != null || vr == null || !vr.ok() || vr.jpegBytes() == null || vr.jpegBytes().length == 0) {
+                    sayVoice(live, (vr != null && vr.errorText() != null && !vr.errorText().isBlank())
+                            ? vr.errorText()
+                            : GregSpeech.visionFailed());
+                    return;
+                }
+                GregAiService.requestVisionChatReply(liveGreg, live, rawMessage, vr.jpegBytes());
+            });
+        });
+    }
+
+    private static void handleVisionFrameFromClient(ServerPlayer player, int reqId, byte[] jpegBytes) {
+        if (player == null) return;
+        UUID pid = player.getUUID();
+        PendingVision pv = PENDING_VISION.get(pid);
+        if (pv == null || pv.requestId() != reqId) {
+            return;
+        }
+        PENDING_VISION.remove(pid, pv);
+        if (jpegBytes == null || jpegBytes.length == 0 || jpegBytes.length > GregVoicePayloads.MAX_VISION_JPEG_BYTES) {
+            pv.future().complete(new VisionFrameResult(false, new byte[0], GregSpeech.visionFailed()));
+            return;
+        }
+        pv.future().complete(new VisionFrameResult(true, jpegBytes, ""));
+    }
+
+    private static void clearPendingVision(UUID pid) {
+        PendingVision pv = PENDING_VISION.remove(pid);
+        if (pv != null && !pv.future().isDone()) {
+            pv.future().complete(new VisionFrameResult(false, new byte[0], "Игрок отключился."));
+        }
     }
 
     private static int clampInt(int v, int min, int max) {
@@ -1085,7 +1719,37 @@ public class GregMod implements ModInitializer {
         };
     }
 
+    private static String normalizeVoiceGiveItemKey(String itemName) {
+        if (itemName == null || itemName.isBlank()) return null;
+        String upper = itemName.trim().toUpperCase(Locale.ROOT);
+        return switch (upper) {
+            case "FOOD", "BREAD", "TORCH", "IRON", "COAL", "GOLD", "DIAMOND",
+                 "COPPER", "EMERALD", "REDSTONE", "LAPIS", "WOOD", "PLANKS",
+                 "STICK", "STONE", "SEEDS", "WHEAT", "CARROT", "POTATO",
+                 "BONE_MEAL", "ARROW", "PICKAXE", "AXE", "SWORD", "SHOVEL",
+                 "HOE", "BOW", "SHIELD", "FISHING_ROD", "FISH", "WOOL",
+                 "LEATHER", "DIRT", "SAND", "GLASS", "WATER_BUCKET" -> upper;
+            default -> GregCommandParser.extractGiveItemKey(itemName);
+        };
+    }
+
+    private static String normalizeVoiceChestCategory(String cat) {
+        if (cat == null || cat.isBlank()) return "GENERAL";
+        String upper = cat.trim().toUpperCase(Locale.ROOT);
+        return switch (upper) {
+            case "ORE_STONE", "WOOD_PLANTS", "FOOD_CROPS", "GENERAL" -> upper;
+            case "ORE", "STONE", "ORES" -> "ORE_STONE";
+            case "WOOD", "PLANTS" -> "WOOD_PLANTS";
+            case "FOOD", "CROPS" -> "FOOD_CROPS";
+            default -> "GENERAL";
+        };
+    }
+
     private boolean tryBindLookedChest(ServerPlayer player, GregEntity greg) {
+        return tryBindLookedChestCategory(player, greg, GregEntity.ChestCategory.GENERAL);
+    }
+
+    public static boolean tryBindLookedChestCategory(ServerPlayer player, GregEntity greg, GregEntity.ChestCategory category) {
         HitResult hit = player.pick(5.0, 0.0f, false);
         if (hit.getType() != HitResult.Type.BLOCK) {
             return false;
@@ -1093,7 +1757,7 @@ public class GregMod implements ModInitializer {
         BlockPos pos = ((BlockHitResult) hit).getBlockPos();
         BlockEntity be = player.serverLevel().getBlockEntity(pos);
         if (be instanceof Container) {
-            greg.setLinkedChestPos(pos);
+            greg.setCategoryChestPos(category, pos);
             return true;
         }
         return false;
@@ -1116,11 +1780,10 @@ public class GregMod implements ModInitializer {
 
     private static GregWandPayloads.WandStateS2C buildWandState(GregEntity greg) {
         GregAiService.VoiceConfig vcfg = GregAiService.getVoiceConfig();
-        int limitPct = GregVoiceBridge.getApproxRemainingLimitPercent();
         if (greg == null) {
             return new GregWandPayloads.WandStateS2C(
                     false, "", "", "", "", "", false, "ASK",
-                    vcfg.subtitles(), limitPct, vcfg.voiceName()
+                    vcfg.subtitles()
             );
         }
         String chest = greg.getLinkedChestPos() == null
@@ -1147,6 +1810,10 @@ public class GregMod implements ModInitializer {
             case DELIVERING -> "Доставка";
             case GO_CONTEXT_POS -> "К метке";
             case PICKUP_ITEM -> "Сбор";
+            case GIVE_ITEM -> "Выдача";
+            case BOARD_BOAT -> "В лодку";
+            case CRAFT_BREAD -> "Хлеб";
+            case COLLECT_DROPS -> "Сбор лута";
         };
         String status = "HP " + Math.round(greg.getHealth()) + "/" + Math.round(greg.getMaxHealth())
                 + " | Настр. " + greg.getMood()
@@ -1160,10 +1827,31 @@ public class GregMod implements ModInitializer {
                 greg.getZoneSummaryText(),
                 greg.isAutoTorchesEnabled(),
                 greg.getDeliveryMode().name(),
-                vcfg.subtitles(),
-                limitPct,
-                vcfg.voiceName()
+                vcfg.subtitles()
         );
+    }
+
+    private static GregCommandParser.ParsedCommand buildVoiceUnequipCommand(String rawItem) {
+        String s = rawItem == null ? "" : rawItem.trim();
+        String low = s.toLowerCase(java.util.Locale.ROOT).replace('ё', 'е');
+        if (low.equals("unequip")) {
+            return new GregCommandParser.ParsedCommand(GregCommandParser.Action.UNEQUIP_ITEM, 0, "", "AUTO");
+        }
+        String cleaned = s
+                .replaceAll("(?iu)(?:^|\\s+)(?:unequip|убери|сними|снять|спрячь|положи|переложи|в\\s+инвентарь|в\\s+рюкзак|в\\s+сумку|из\\s+рук|из\\s+руки|из\\s+левой\\s+руки|из\\s+правой\\s+руки|с\\s+себя|offhand)(?=\\s|$)", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        String cLow = cleaned.toLowerCase(java.util.Locale.ROOT).replace('ё', 'е');
+        String hint;
+        if (cLow.contains("ботин") || cLow.contains("сапог") || cLow.contains("boots")) hint = "FEET";
+        else if (cLow.contains("шлем") || cLow.contains("helmet")) hint = "HEAD";
+        else if (cLow.contains("нагруд") || cLow.contains("chestplate")) hint = "CHEST";
+        else if (cLow.contains("понож") || cLow.contains("штан") || cLow.contains("leggings")) hint = "LEGS";
+        else if (cLow.contains("брон") || cLow.contains("armor")) hint = "ARMOR_ALL";
+        else if (cLow.equals("все") || cLow.equals("all")) hint = "ALL";
+        else if (low.contains("offhand") || low.contains("лев") || low.contains("втор") || cLow.contains("щит") || cLow.contains("shield")) hint = "OFFHAND";
+        else hint = "AUTO";
+        return new GregCommandParser.ParsedCommand(GregCommandParser.Action.UNEQUIP_ITEM, 0, cleaned, hint);
     }
 
     private void handleWandAction(ServerPlayer player, String actionId) {
@@ -1176,11 +1864,6 @@ public class GregMod implements ModInitializer {
         }
         if ("VOICE_TOGGLE_SUBTITLES".equals(actionId)) {
             GregAiService.toggleVoiceSubtitles();
-            openWandMenu(player);
-            return;
-        }
-        if ("VOICE_CYCLE_VOICE".equals(actionId)) {
-            GregAiService.cycleVoiceName();
             openWandMenu(player);
             return;
         }
@@ -1204,7 +1887,7 @@ public class GregMod implements ModInitializer {
                 say(player, GregSpeech.modeOwner());
             }
             case "DEL_CHEST" -> {
-                if (greg.getLinkedChestPos() != null) {
+                if (greg.hasAnyLinkedChest()) {
                     greg.setDeliveryMode(GregEntity.DeliveryMode.TO_CHEST);
                     say(player, GregSpeech.chestModeExisting());
                 } else {
@@ -1242,6 +1925,12 @@ public class GregMod implements ModInitializer {
     public static void sayVoice(ServerPlayer player, String text) {
         if (player != null && text != null && !text.isBlank()) {
             player.displayClientMessage(Component.literal("<Грег> " + text), false);
+        }
+    }
+
+    public static void sayVoiceSubtitle(ServerPlayer player, String text) {
+        if (player != null && text != null && !text.isBlank()) {
+            player.displayClientMessage(Component.literal("§7[Голос] §r<Грег> " + text), false);
         }
     }
 

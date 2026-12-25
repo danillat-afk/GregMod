@@ -108,12 +108,19 @@ public final class GregVoiceAudio {
      * expected by Simple Voice Chat's AudioPlayer.
      */
     public static final class PcmFrameBuffer {
-        public static final int DEFAULT_MAX_FRAMES = 500; // 10 seconds at 20 ms/frame
+        public static final int DEFAULT_MAX_FRAMES = 1500; // 30 seconds at 20 ms/frame
+        public static final int PREBUFFER_FRAMES = 5; // 100 ms initial jitter buffer
+        public static final long PREBUFFER_MAX_WAIT_MS = 350L;
+        public static final long STREAM_UNDERRUN_GRACE_MS = 1800L;
+        private static final short[] SILENCE_FRAME = new short[SVC_FRAME_SAMPLES];
 
         private final int maxFrames;
         private final Deque<short[]> frames = new ArrayDeque<>();
         private short[] tail = new short[SVC_FRAME_SAMPLES];
         private int tailLen = 0;
+        private boolean streamActive = false;
+        private boolean prebuffering = false;
+        private long lastAudioOfferMs = 0L;
 
         public PcmFrameBuffer() {
             this(DEFAULT_MAX_FRAMES);
@@ -142,6 +149,33 @@ public final class GregVoiceAudio {
             }
         }
 
+        public synchronized void offerStream(short[] samples, long nowMs) {
+            if (samples == null || samples.length == 0) {
+                return;
+            }
+            if (!streamActive && frames.isEmpty() && tailLen == 0) {
+                prebuffering = true;
+            }
+            offer(samples);
+            streamActive = true;
+            lastAudioOfferMs = nowMs;
+            if (frames.size() >= PREBUFFER_FRAMES) {
+                prebuffering = false;
+            }
+        }
+
+        public synchronized void touchStream(long nowMs) {
+            if (streamActive) {
+                lastAudioOfferMs = nowMs;
+            }
+        }
+
+        public synchronized void markStreamEnd() {
+            flush();
+            streamActive = false;
+            prebuffering = false;
+        }
+
         public synchronized void flush() {
             if (tailLen > 0) {
                 enqueueLocked(tail);
@@ -154,10 +188,31 @@ public final class GregVoiceAudio {
             return frames.pollFirst();
         }
 
+        public synchronized short[] pollFrameStreaming(long nowMs) {
+            if (prebuffering && streamActive) {
+                if (frames.size() < PREBUFFER_FRAMES && (nowMs - lastAudioOfferMs) < PREBUFFER_MAX_WAIT_MS) {
+                    return SILENCE_FRAME;
+                }
+                prebuffering = false;
+            }
+            if (!frames.isEmpty()) {
+                return frames.pollFirst();
+            }
+            if (streamActive && (nowMs - lastAudioOfferMs) < STREAM_UNDERRUN_GRACE_MS) {
+                return SILENCE_FRAME;
+            }
+            streamActive = false;
+            prebuffering = false;
+            return null;
+        }
+
         public synchronized void clear() {
             frames.clear();
             tail = new short[SVC_FRAME_SAMPLES];
             tailLen = 0;
+            streamActive = false;
+            prebuffering = false;
+            lastAudioOfferMs = 0L;
         }
 
         public synchronized int queuedFrames() {

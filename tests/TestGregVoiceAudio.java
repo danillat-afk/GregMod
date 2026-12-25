@@ -86,6 +86,32 @@ public class TestGregVoiceAudio {
         buf.offer(new short[960 * 5]);
         check("buffer capped at maxFrames=3", buf.queuedFrames() == 3);
 
+        // 5. Streaming jitter buffer: prebuffer silence, underrun grace silence, markStreamEnd, timeout
+        GregVoiceAudio.PcmFrameBuffer sbuf = new GregVoiceAudio.PcmFrameBuffer();
+        long t0 = 10_000L;
+        sbuf.offerStream(new short[960 * 2], t0); // less than PREBUFFER_FRAMES (5)
+        short[] preSil = sbuf.pollFrameStreaming(t0 + 20);
+        check("stream prebuffer returns silence before 5 frames", preSil != null && preSil.length == 960 && preSil[0] == 0);
+        short[] realChunk = new short[960 * 4];
+        for (int i = 0; i < realChunk.length; i++) realChunk[i] = 777;
+        sbuf.offerStream(realChunk, t0 + 40);
+        short[] firstReal = sbuf.pollFrameStreaming(t0 + 50);
+        check("stream exits prebuffer and returns queued audio", firstReal != null && firstReal[0] == 0);
+        for (int i = 0; i < 5; i++) sbuf.pollFrameStreaming(t0 + 60 + i * 20);
+        short[] graceSil = sbuf.pollFrameStreaming(t0 + 200);
+        check("stream underrun grace returns silence instead of null", graceSil != null && graceSil.length == 960 && graceSil[0] == 0);
+        sbuf.touchStream(t0 + 1500);
+        short[] touchedSil = sbuf.pollFrameStreaming(t0 + 2000);
+        check("stream touchStream extends underrun grace", touchedSil != null && touchedSil.length == 960);
+        short[] timedOut = sbuf.pollFrameStreaming(t0 + 1500 + GregVoiceAudio.PcmFrameBuffer.STREAM_UNDERRUN_GRACE_MS + 10);
+        check("stream returns null after underrun grace timeout", timedOut == null);
+
+        sbuf.offerStream(new short[]{123, 456}, t0 + 5000);
+        sbuf.markStreamEnd();
+        short[] endTail = sbuf.pollFrameStreaming(t0 + 5010);
+        check("markStreamEnd flushes tail frame", endTail != null && endTail[0] == 123 && endTail[1] == 456 && endTail[2] == 0);
+        check("markStreamEnd returns null immediately after tail", sbuf.pollFrameStreaming(t0 + 5030) == null);
+
         System.out.println("TestGregVoiceAudio: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
             System.exit(1);

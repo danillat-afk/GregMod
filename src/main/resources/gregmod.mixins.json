@@ -3,7 +3,8 @@
   "package": "com.danil.gregmod.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
-    "CommandsMixin"
+    "CommandsMixin",
+    "PlayerAdvancementsMixin"
   ],
   "injectors": {
     "defaultRequire": 1
