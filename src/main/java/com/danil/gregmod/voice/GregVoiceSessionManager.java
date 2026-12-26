@@ -42,6 +42,9 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
     private static final long RESUMPTION_HANDLE_TTL_MS = 5 * 60_000L; // 5 minutes
     private static final long RECONNECT_BACKOFF_MS = 5_000L;
     private static final long NOTICE_THROTTLE_MS = 5_000L;
+    private static final double MIC_RMS_SPEECH_THRESHOLD = 180.0;
+    private static final long MIC_HANGOVER_MS = 400L;
+    private static final long DELTA_COOLDOWN_MS = 4_000L;
 
     private final VoicechatServerApi api;
     private final HttpClient httpClient;
@@ -100,8 +103,10 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         if (!active) {
             s.pttHeld = false;
             s.canTalkNow = false;
+            boolean hadSpeech = s.speechSentInCurrentPtt;
+            s.speechSentInCurrentPtt = false;
             GregLiveClient client = s.liveClient;
-            if (client != null && client.isOpen()) {
+            if (hadSpeech && client != null && client.isOpen()) {
                 s.lastActivityMs = System.currentTimeMillis();
                 audioWorker.execute(client::sendAudioStreamEnd);
             }
@@ -132,14 +137,6 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
             s.canTalkNow = false;
             return;
         }
-        double maxDistSq = (double) cfg.radiusBlocks() * cfg.radiusBlocks();
-        if (greg.level() != player.level() || greg.distanceToSqr(player) > maxDistSq) {
-            int dist = (int) Math.round(Math.sqrt(greg.distanceToSqr(player)));
-            sendThrottledNotice(s, player, "Грег слишком далеко (" + dist + " бл., радиус голоса " + cfg.radiusBlocks() + " бл.).");
-            s.canTalkNow = false;
-            return;
-        }
-
         long now = System.currentTimeMillis();
         if (now < s.backoffUntilMs) {
             sendThrottledNotice(s, player, "Связь с Gemini Live перезагружается, попробуй через пару секунд.");
@@ -147,14 +144,22 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
             return;
         }
 
-        // Safe on main server thread: bind/update 3D EntityAudioChannel and snapshot world context.
-        ensureEntityChannel(s, greg, player.serverLevel().dimension(), cfg.radiusBlocks());
+        // Safe on main server thread: bind/update 3D EntityAudioChannel (radio expands range or attaches to player across dims).
+        if (greg.level() == player.level()) {
+            int dist = (int) Math.ceil(Math.sqrt(greg.distanceToSqr(player)));
+            int channelRange = Math.max(cfg.radiusBlocks(), dist + 16);
+            ensureEntityChannel(s, greg, player.serverLevel().dimension(), channelRange);
+        } else {
+            ensureEntityChannel(s, player, player.serverLevel().dimension(), Math.max(16, cfg.radiusBlocks()));
+        }
         Map<String, String> contextFields = GregAiService.buildContextFieldsForVoice(greg, player);
         String contextSnapshot = GregAiService.formatContextFields(contextFields);
 
         // Instant barge-in: pressing PTT immediately cuts off Greg's current voice output.
         interruptPlayback(s);
 
+        s.speechSentInCurrentPtt = false;
+        s.lastSpeechDetectedMs = 0L;
         s.pttHeld = true;
         s.canTalkNow = true;
         s.lastActivityMs = now;
@@ -231,7 +236,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                 cfg.model().replace("models/", ""),
                 cfg.voiceName(),
                 cfg.radiusBlocks(),
-                cfg.subtitles() ? "вкл" : "выкл",
+                GregAiService.isVoiceSubtitlesEnabled(player.getUUID()) ? "вкл" : "выкл",
                 hasKey ? "есть" : "нет",
                 connected ? "онлайн" : "ожидание",
                 hasResume ? "да" : "нет",
@@ -321,7 +326,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
     }
 
     private String computeAndRecordContextDelta(PlayerSession s, Map<String, String> fresh, long nowMs) {
-        if (nowMs - s.lastDeltaSentMs < 2_000L) {
+        if (nowMs - s.lastDeltaSentMs < DELTA_COOLDOWN_MS) {
             return "";
         }
         Map<String, String> prev = s.lastContextFields;
@@ -330,27 +335,74 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
             String k = e.getKey();
             String v = e.getValue() == null ? "" : e.getValue();
             String old = prev.getOrDefault(k, "");
-            if (!v.equals(old)) {
-                if (!sb.isEmpty()) sb.append(" ");
-                sb.append(k).append(":").append(v.isEmpty() ? "нет" : v);
+            if (v.equals(old)) continue;
+            if (("HP".equals(k) || "игрокHP".equals(k)) && isMinorHpChange(old, v)) {
+                continue;
             }
+            if ("поз".equals(k) && isMinorPositionChange(old, v)) {
+                continue;
+            }
+            if (!sb.isEmpty()) sb.append(" ");
+            sb.append(k).append(":").append(v.isEmpty() ? "нет" : v);
         }
-        s.lastContextFields = new LinkedHashMap<>(fresh);
         if (!sb.isEmpty()) {
+            s.lastContextFields = new LinkedHashMap<>(fresh);
             s.lastDeltaSentMs = nowMs;
         }
         return sb.toString();
     }
 
-    private void ensureEntityChannel(PlayerSession s, GregEntity greg, ResourceKey<Level> dimension, int radiusBlocks) {
-        UUID gregUuid = greg.getUUID();
+    private static boolean isMinorHpChange(String oldVal, String newVal) {
+        int oldHp = parseLeadingInt(oldVal, -1);
+        int newHp = parseLeadingInt(newVal, -1);
+        if (oldHp < 0 || newHp < 0) return false;
+        if (newHp <= 6 || oldHp <= 6) return false;
+        return Math.abs(newHp - oldHp) < 3;
+    }
+
+    private static boolean isMinorPositionChange(String oldVal, String newVal) {
+        if (oldVal == null || oldVal.isEmpty() || newVal == null || newVal.isEmpty()) return false;
+        boolean oldNear = oldVal.startsWith("рядом");
+        boolean newNear = newVal.startsWith("рядом");
+        if (oldNear && newNear) return true;
+        boolean oldOther = oldVal.startsWith("другое");
+        boolean newOther = newVal.startsWith("другое");
+        if (oldOther != newOther || oldNear != newNear) return false;
+        int oldDist = parseParenDist(oldVal);
+        int newDist = parseParenDist(newVal);
+        if (oldDist >= 0 && newDist >= 0) {
+            return (oldDist / 10) == (newDist / 10);
+        }
+        return false;
+    }
+
+    private static int parseLeadingInt(String s, int fallback) {
+        if (s == null || s.isEmpty()) return fallback;
+        int end = 0;
+        while (end < s.length() && Character.isDigit(s.charAt(end))) end++;
+        if (end == 0) return fallback;
+        try {
+            return Integer.parseInt(s.substring(0, end));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static int parseParenDist(String s) {
+        int open = s.indexOf('(');
+        if (open < 0) return -1;
+        return parseLeadingInt(s.substring(open + 1), -1);
+    }
+
+    private void ensureEntityChannel(PlayerSession s, net.minecraft.world.entity.Entity anchor, ResourceKey<Level> dimension, int radiusBlocks) {
+        UUID anchorUuid = anchor.getUUID();
         EntityAudioChannel ch = s.channel;
-        if (ch != null && gregUuid.equals(s.channelGregUuid) && dimension.equals(s.channelDimension)) {
+        if (ch != null && anchorUuid.equals(s.channelGregUuid) && dimension.equals(s.channelDimension)) {
             ch.setDistance((float) radiusBlocks);
             return;
         }
         interruptPlayback(s);
-        de.maxhenkel.voicechat.api.Entity wrapped = api.fromEntity(greg);
+        de.maxhenkel.voicechat.api.Entity wrapped = api.fromEntity(anchor);
         if (wrapped == null) {
             return;
         }
@@ -358,7 +410,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         if (created != null) {
             created.setDistance((float) radiusBlocks);
             s.channel = created;
-            s.channelGregUuid = gregUuid;
+            s.channelGregUuid = anchorUuid;
             s.channelDimension = dimension;
         }
     }
@@ -430,7 +482,7 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                             if (s.playbackBuffer.hasPendingData()) {
                                 ensureAudioPlayerRunning(s);
                             }
-                            if (GregAiService.getVoiceConfig().subtitles()
+                            if (GregAiService.isVoiceSubtitlesEnabled(s.playerId)
                                     && outputTranscript != null && !outputTranscript.isBlank()) {
                                 MinecraftServer srv = s.server;
                                 if (srv != null) {
@@ -440,6 +492,17 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                                             GregMod.sayVoiceSubtitle(p, outputTranscript);
                                         }
                                     });
+                                }
+                            }
+                            if (s.pendingGoAwayReconnect && !s.pttHeld) {
+                                synchronized (s.lifecycleLock) {
+                                    GregLiveClient c = holder[0];
+                                    if (c != null && s.liveClient == c && !s.pttHeld) {
+                                        s.liveClient = null;
+                                        s.pendingGoAwayReconnect = false;
+                                        c.close();
+                                        LOGGER.info("Deferred Gemini Live goAway closed cleanly after turn for {}", s.playerId);
+                                    }
                                 }
                             }
                         }
@@ -527,10 +590,19 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
 
                         @Override
                         public void onGoAway() {
-                            GregLiveClient c = holder[0];
-                            if (c != null && s.liveClient == c) {
-                                s.liveClient = null;
-                                c.close();
+                            synchronized (s.lifecycleLock) {
+                                GregLiveClient c = holder[0];
+                                if (c == null || s.liveClient != c) {
+                                    return;
+                                }
+                                if (s.pttHeld || isVoiceInteractionActive(s.playerId)) {
+                                    s.pendingGoAwayReconnect = true;
+                                    LOGGER.info("Gemini Live goAway deferred until turn completes for {}", s.playerId);
+                                } else {
+                                    s.liveClient = null;
+                                    s.pendingGoAwayReconnect = false;
+                                    c.close();
+                                }
                             }
                         }
 
@@ -558,8 +630,11 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                         @Override
                         public void onClosed(int statusCode, String reason) {
                             s.playbackBuffer.markStreamEnd();
-                            if (s.liveClient == holder[0]) {
-                                s.liveClient = null;
+                            synchronized (s.lifecycleLock) {
+                                if (s.liveClient == holder[0]) {
+                                    s.liveClient = null;
+                                    s.pendingGoAwayReconnect = false;
+                                }
                             }
                             if (statusCode != 1000 && statusCode != 1001) {
                                 LOGGER.warn("Gemini Live closed for {} (code={} reason={})",
@@ -575,8 +650,11 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
                         @Override
                         public void onError(String message) {
                             s.playbackBuffer.markStreamEnd();
-                            if (s.liveClient == holder[0]) {
-                                s.liveClient = null;
+                            synchronized (s.lifecycleLock) {
+                                if (s.liveClient == holder[0]) {
+                                    s.liveClient = null;
+                                    s.pendingGoAwayReconnect = false;
+                                }
                             }
                             s.backoffUntilMs = System.currentTimeMillis() + RECONNECT_BACKOFF_MS;
                             LOGGER.warn("Gemini Live error for {}: {}", s.playerId, message);
@@ -616,9 +694,17 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
             if (pcm48k == null || pcm48k.length == 0) {
                 return;
             }
+            long nowMs = System.currentTimeMillis();
+            double rms = GregVoiceAudio.computeRms(pcm48k);
+            if (rms >= MIC_RMS_SPEECH_THRESHOLD) {
+                s.lastSpeechDetectedMs = nowMs;
+            } else if ((nowMs - s.lastSpeechDetectedMs) > MIC_HANGOVER_MS) {
+                return;
+            }
             byte[] pcm16kLe = GregVoiceAudio.downsample48kTo16kPcmLe(pcm48k);
             if (pcm16kLe.length > 0) {
-                s.lastActivityMs = System.currentTimeMillis();
+                s.lastActivityMs = nowMs;
+                s.speechSentInCurrentPtt = true;
                 client.sendAudioPcm16k(pcm16kLe);
             }
         } catch (Exception e) {
@@ -800,6 +886,9 @@ public final class GregVoiceSessionManager implements GregVoiceBridge.VoiceHooks
         volatile long lastNoticeMs = 0L;
         volatile long lastInitiativeMs = 0L;
         volatile long lastDeltaSentMs = 0L;
+        volatile long lastSpeechDetectedMs = 0L;
+        volatile boolean speechSentInCurrentPtt = false;
+        volatile boolean pendingGoAwayReconnect = false;
         volatile Map<String, String> lastContextFields = new LinkedHashMap<>();
 
         volatile String resumptionHandle;

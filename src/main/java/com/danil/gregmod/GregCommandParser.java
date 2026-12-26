@@ -27,6 +27,8 @@ public class GregCommandParser {
         LEAVE_BOAT,
         CRAFT_BREAD,
         BIND_CHEST_CATEGORY,
+        TAKE_FROM_FURNACE,
+        TAKE_FROM_CHEST,
         GIVE_WAND,
         SMELT,
         BUILD_AREA,
@@ -124,6 +126,7 @@ public class GregCommandParser {
                 case TELEPORT, FOLLOW, STAY, GUARD, SET_HOME, GO_HOME,
                      CHOP_WOOD, FISH, HUNT_FOOD, MINE_ORE, FARM,
                      GIVE_ITEM, DROP_ITEM, EQUIP_ITEM, UNEQUIP_ITEM, BOARD_BOAT, LEAVE_BOAT, CRAFT_BREAD, BIND_CHEST_CATEGORY,
+                     TAKE_FROM_FURNACE, TAKE_FROM_CHEST,
                      SAVE_WAYPOINT, GO_WAYPOINT, REMEMBER_FACT, FORGET_FACT, LOOK_SCREEN, SET_REMINDER, COLLECT_DROPS,
                      GIVE_WAND, SMELT, BUILD_AREA, BREAK_LOOKED,
                      TORCHES_ON, TORCHES_OFF, PLACE_TORCH,
@@ -244,6 +247,12 @@ public class GregCommandParser {
         ParsedCommand bindChestCmd = parseBindChestCategory(text);
         if (bindChestCmd != null) {
             return bindChestCmd;
+        }
+
+        // 3a2. Забор предметов из печек и сундуков (ПЕРЕД EQUIP_ITEM, DELIVERY_CHEST, SMELT, PICKUP)
+        ParsedCommand takeContainerCmd = parseTakeFromContainer(text, shortClean);
+        if (takeContainerCmd != null) {
+            return takeContainerCmd;
         }
 
         // 3b. Явные команды снятия/уборки и экипировки
@@ -647,7 +656,8 @@ public class GregCommandParser {
         }
 
         if (containsAny(text,
-                "где мы", "что за биом", "какой биом", "куда мы пришли", "где я", "координаты", "где дом", "где база")) {
+                "где мы", "что за биом", "какой биом", "куда мы пришли", "где я", "координаты", "где дом", "где база",
+                "ты где", "где ты", "где грег", "куда пропал", "где пропал", "потерял тебя", "куда ты делся", "где ты там")) {
             return new ParsedCommand(Action.CHAT_WHERE_ARE_WE, 0);
         }
 
@@ -1227,15 +1237,17 @@ public class GregCommandParser {
         String slotHint;
         if (containsAny(text, "в левую руку", "в левую", "во вторую руку", "в оффхенд")) {
             slotHint = "OFFHAND";
+        } else if (containsAny(text, "в правую руку", "в правую", "в основную руку", "в руки", "в руку")) {
+            slotHint = "MAINHAND";
         } else if (containsAny(text, "надень", "одень")) {
             slotHint = "ARMOR";
         } else {
-            slotHint = "MAINHAND";
+            slotHint = "AUTO";
         }
 
         String itemQuery = shortClean
                 .replaceAll("(?<![а-яa-z0-9_])(?:возьми|бери|подержи|достань|экипируй|вооружись|надень|одень|переключись|переключи|смени|на)(?![а-яa-z0-9_])", " ")
-                .replaceAll("(?<![а-яa-z0-9_])(?:в\\s+левую\\s+руку|во\\s+вторую\\s+руку|в\\s+правую\\s+руку|в\\s+основную\\s+руку|в\\s+левую|в\\s+оффхенд|в\\s+руки|в\\s+руку|на\\s+себя|из\\s+рюкзака|из\\s+инвентаря|из\\s+сумки)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:в\\s+левую\\s+руку|во\\s+вторую\\s+руку|в\\s+правую\\s+руку|в\\s+основную\\s+руку|в\\s+левую|в\\s+правую|в\\s+оффхенд|в\\s+руки|в\\s+руку|на\\s+себя|из\\s+рюкзака|из\\s+инвентаря|из\\s+сумки)(?![а-яa-z0-9_])", " ")
                 .replaceAll("(?<![а-яa-z0-9_])(?:пожалуйста|плиз|пж|себе|у\\s+себя|свой|свою|свое|своё|свои|быстро|давай|лучше|уже|просто|хотя\\s+бы|а|ну|и)(?![а-яa-z0-9_])", " ")
                 .replaceAll("\\s+", " ")
                 .trim();
@@ -1377,6 +1389,56 @@ public class GregCommandParser {
         return new ParsedCommand(Action.FARM, amount, crop, null);
     }
 
+    private static final Pattern ALL_WORD_PATTERN = Pattern.compile("(?<![а-яa-z0-9_])(?:все|всё)(?![а-яa-z0-9_])");
+    private static final Pattern BUILD_MATERIAL_PATTERN = Pattern.compile("(?<![а-яa-z0-9_])из\\s+([а-яa-z0-9_]+(?:\\s+[а-яa-z0-9_]+)?)");
+
+    private static ParsedCommand parseTakeFromContainer(String text, String shortClean) {
+        if (text.contains("?")) {
+            return null;
+        }
+        boolean fromFurnace = containsAny(text, "из печ", "из печк", "из плавильн", "из коптильн");
+        boolean fromChest = containsAny(text, "из сундук", "из бочк", "со склад", "из ящик");
+        if (!fromFurnace && !fromChest) {
+            return null;
+        }
+        boolean hasTakeVerb = fromFurnace
+                ? containsAny(text, "забер", "забр", "возьм", "взят", "достан", "вытащ", "выгруз", "сним", "бери", "принес")
+                : containsAny(text, "забер", "забр", "возьм", "взят", "достан", "вытащ", "принес", "бери", "выгруз");
+        if (!hasTakeVerb) {
+            return null;
+        }
+
+        int amount = extractAmount(text, 0);
+        if (amount <= 0 && ALL_WORD_PATTERN.matcher(text).find()) {
+            amount = 512;
+        }
+
+        String itemQuery = shortClean
+                .replaceAll("\\b\\d+\\b", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:из\\s+печки|из\\s+печи|из\\s+печек|из\\s+печей|из\\s+плавильни|из\\s+коптильни|из\\s+сундука|из\\s+сундуков|из\\s+бочки|из\\s+бочек|со\\s+склада|из\\s+ящика)(?![а-яa-z0-9_])", " ")
+                .replaceAll("(?<![а-яa-z0-9_])(?:забери|забрать|забирай|возьми|взять|бери|достань|достать|вытащи|вытащить|выгрузи|выгрузить|сними|снять|принеси|принести|все|всё|вещи|ресурсы|лут|предметы|готовое|готовую|готовый|штук|штуки|штуку|шт|пожалуйста|плиз|пж|грег|мне|там|тут|себе|обратно|давай|уже|просто|и|а|ну)(?![а-яa-z0-9_])", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+
+        String normalizedItem = itemQuery.isEmpty() ? null : itemQuery;
+        return new ParsedCommand(fromFurnace ? Action.TAKE_FROM_FURNACE : Action.TAKE_FROM_CHEST, amount, normalizedItem, null);
+    }
+
+    private static String extractBuildMaterial(String text) {
+        Matcher m = BUILD_MATERIAL_PATTERN.matcher(text);
+        if (!m.find()) {
+            return null;
+        }
+        String raw = m.group(1).trim();
+        raw = raw.replaceAll("(?<![а-яa-z0-9_])(?:и|а|но|потом|затем|радиус[а-я]*|высот[а-я]*|размер[а-я]*|блок[а-я]*|пожалуйста|плиз|пж|сделай|построй|тут|здесь|вокруг|зону|участок|мне)(?![а-яa-z0-9_]).*", "")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (raw.isEmpty() || raw.matches("\\d+")) {
+            return null;
+        }
+        return raw;
+    }
+
     private static ParsedCommand parseBuildArea(String text) {
         if (containsAny(text,
                 "построй стен", "сделай стен", "обнеси стен",
@@ -1385,14 +1447,16 @@ public class GregCommandParser {
             boolean fence = text.contains("забор");
             int h = extractAmount(text, fence ? 1 : 3);
             h = Math.max(1, Math.min(6, h));
-            return new ParsedCommand(Action.BUILD_AREA, h, "WALLS", fence ? "FENCE" : "SOLID");
+            String material = fence ? "FENCE" : extractBuildMaterial(text);
+            return new ParsedCommand(Action.BUILD_AREA, h, "WALLS", material != null ? material : "SOLID");
         }
         if (containsAny(text,
                 "сделай пол", "построй пол", "замости",
                 "сделай платформ", "построй платформ", "выложи пол",
                 "сделай площадк", "построй площадк")) {
             int radius = extractAmount(text, 0);
-            return new ParsedCommand(Action.BUILD_AREA, radius, "FLOOR", null);
+            String material = extractBuildMaterial(text);
+            return new ParsedCommand(Action.BUILD_AREA, radius, "FLOOR", material);
         }
         if (containsAny(text,
                 "выровняй", "разровняй", "выравнивай",
@@ -1470,7 +1534,7 @@ public class GregCommandParser {
                 "меч", "брон", "кирк", "топор", "лопат", "мотыг", "щит", "голем",
                 "яблок", "морков", "двер", "люк", "решетк", "нагрудник", "шлем", "понож", "ботинк");
 
-        String oreFilter = detectOreFilter(text, hasDigVerb || hasDirectShaft);
+        String oreFilter = detectOreFilter(text, hasDigVerb || hasDirectShaft, mentionsCraftedOrMob, hasNeedIntent);
 
         boolean triggerPassage = hasPassageWord && containsAny(text,
                 "делай", "сделай", "тяни", "пролож", "давай", "погнали", "пошли", "вперед", "прямо");
@@ -1497,7 +1561,7 @@ public class GregCommandParser {
         return null;
     }
 
-    private static String detectOreFilter(String text, boolean hasMineVerb) {
+    private static String detectOreFilter(String text, boolean hasMineVerb, boolean mentionsCraftedOrMob, boolean hasNeedIntent) {
         if (containsAny(text, "алмаз", "брюлик", "даймонд")) return "DIAMOND";
         if (containsAny(text, "изумруд", "эмеральд")) return "EMERALD";
         if (containsAny(text, "желез")) return "IRON";
@@ -1511,6 +1575,15 @@ public class GregCommandParser {
         if (containsAny(text, "уголь", "угля", "уголек", "уголька", "угольком")
                 || (hasMineVerb && text.contains("угол") && !text.contains("угол дом"))) {
             return "COAL";
+        }
+        if (!mentionsCraftedOrMob && (hasMineVerb || hasNeedIntent)) {
+            if (containsAny(text, "сланец", "сланца", "сланцем", "дипслейт")) return "DEEPSLATE";
+            if (containsAny(text, "грави")) return "GRAVEL";
+            if (containsAny(text, "глин")) return "CLAY";
+            if (containsAny(text, "песок", "песк", "песоч")) return "SAND";
+            if (containsAny(text, "булыж", "камен", "камн") && !text.contains("красн")) return "STONE";
+            boolean earthPrep = containsAny(text, "под земл", "с земл", "на земл", "по земл", "до земл", "в земл");
+            if (!earthPrep && containsAny(text, "земл", "дерн", "дёрн", "гряз")) return "DIRT";
         }
         return null;
     }

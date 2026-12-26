@@ -91,6 +91,21 @@ public final class GregVoiceAudio {
         return out;
     }
 
+    /**
+     * Computes root-mean-square amplitude of signed 16-bit PCM samples (0.0 for silence/empty).
+     */
+    public static double computeRms(short[] samples) {
+        if (samples == null || samples.length == 0) {
+            return 0.0;
+        }
+        double sumSq = 0.0;
+        for (short s : samples) {
+            double v = s;
+            sumSq += v * v;
+        }
+        return Math.sqrt(sumSq / samples.length);
+    }
+
     private static short readPcm16Le(byte[] data, int offset) {
         int lo = data[offset] & 0xFF;
         int hi = data[offset + 1];

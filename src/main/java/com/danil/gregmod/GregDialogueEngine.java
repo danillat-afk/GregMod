@@ -219,7 +219,7 @@ public class GregDialogueEngine {
     }
 
     public static void tickEchoSpots(GregEntity greg, Player owner, boolean inCombat) {
-        if (inCombat || greg.tickCount % 60 != 0 || greg.getEchoSpots().isEmpty()) {
+        if (inCombat || greg.isInVoiceConversation() || greg.tickCount % 60 != 0 || greg.getEchoSpots().isEmpty()) {
             return;
         }
         String currentDim = greg.level().dimension().location().toString();
@@ -277,7 +277,9 @@ public class GregDialogueEngine {
                     || greg.getPendingTopic() == PendingTopic.WAIT_APOLOGY) {
                 greg.setPendingTopic(PendingTopic.NONE);
             }
-            greg.chatToOwner(owner, GregSpeech.gotFoodThanks());
+            if (!greg.isInVoiceConversation()) {
+                greg.chatToOwner(owner, GregSpeech.gotFoodThanks());
+            }
         }
     }
 
@@ -295,7 +297,7 @@ public class GregDialogueEngine {
         greg.addTrait(GregEntity.RelationshipTrait.CHEATER, 2);
         greg.recordEvent(EventType.OWNER_CHEATED, lowerCmd);
 
-        if (!greg.canCommentCheat()) {
+        if (!greg.canCommentCheat() || greg.isInVoiceConversation()) {
             return;
         }
         greg.resetCheatCommentCooldown();
@@ -360,6 +362,7 @@ public class GregDialogueEngine {
             case BOARD_BOAT -> "идёт к лодке";
             case CRAFT_BREAD -> "крафтит хлеб у верстака";
             case COLLECT_DROPS -> "собирает лут с земли";
+            case TAKE_FROM_CONTAINER -> "забирает вещи из контейнера";
         };
     }
 
@@ -1110,19 +1113,33 @@ public class GregDialogueEngine {
         }
         String currentDim = greg.level().dimension().location().toString();
 
-        // Аномалии (телепорт игрока >28 блоков за 2 сек и внезапно опустевшая рука)
+        // Всегда обновляем отслеживаемые координаты и руку (без спама в голосе и на креативе)
         Vec3 ownerPosNow = owner.position();
         Vec3 prevPos = greg.getLastOwnerPos();
-        if (prevPos != null && owner.isAlive() && greg.canWarnAnomaly()) {
+        greg.setLastOwnerPos(ownerPosNow);
+
+        ItemStack handNow = owner.getMainHandItem();
+        String handCatNow = classifyOwnerHand(handNow);
+        String prevHandCat = greg.getLastOwnerHandCategory();
+        greg.setLastOwnerHandCategory(handCatNow);
+
+        // Не перебиваем живой голосовой разговор фоновыми текстовыми репликами и аномалиями
+        if (greg.isInVoiceConversation()) {
+            greg.setAfkCheckPos(ownerPosNow);
+            greg.resetOwnerAfkTicks();
+            return;
+        }
+
+        // Аномалии (телепорт игрока >28 блоков за 2 сек и внезапно опустевшая рука)
+        boolean creativeOrFlying = owner.isCreative() || owner.isSpectator() || owner.getAbilities().flying;
+        if (!creativeOrFlying && prevPos != null && owner.isAlive() && greg.canWarnAnomaly()) {
             double jumpSq = ownerPosNow.distanceToSqr(prevPos);
             if (jumpSq > 28.0 * 28.0 && greg.distanceToSqr(owner) <= 900.0) {
-                greg.chatToOwner(owner, GregSpeech.anomalyTeleport());
+                greg.chatAmbientToOwner(owner, GregSpeech.anomalyTeleport());
                 greg.resetAnomalyCooldown();
-                greg.setLastOwnerPos(ownerPosNow);
                 return;
             }
         }
-        greg.setLastOwnerPos(ownerPosNow);
 
         // Трекинг AFK игрока (во время голосового/текстового разговора не считаем игрока AFK)
         Vec3 afkPos = greg.getAfkCheckPos();
@@ -1136,23 +1153,11 @@ public class GregDialogueEngine {
             greg.resetOwnerAfkTicks();
         }
 
-        // Трекинг внезапной пропажи дорогого предмета / стака из руки игрока
-        ItemStack handNow = owner.getMainHandItem();
-        String handCatNow = classifyOwnerHand(handNow);
-        String prevHandCat = greg.getLastOwnerHandCategory();
-        greg.setLastOwnerHandCategory(handCatNow);
         if ("VALUABLE".equals(prevHandCat) && "EMPTY".equals(handCatNow)
                 && greg.canWarnAnomaly() && greg.distanceToSqr(owner) <= 400.0
                 && greg.getRandom().nextFloat() < 0.25f) {
-            greg.chatToOwner(owner, GregSpeech.anomalyEmptyHand());
+            greg.chatAmbientToOwner(owner, GregSpeech.anomalyEmptyHand());
             greg.resetAnomalyCooldown();
-            return;
-        }
-
-        // Не перебиваем живой голосовой разговор фоновыми текстовыми репликами
-        if (greg.isInVoiceConversation()) {
-            greg.setAfkCheckPos(ownerPosNow);
-            greg.resetOwnerAfkTicks();
             return;
         }
 
@@ -1166,21 +1171,21 @@ public class GregDialogueEngine {
                 && greg.getHealth() < greg.getMaxHealth() * 0.75f) {
             greg.setPendingTopic(PendingTopic.ASKED_FOR_FOOD);
             greg.openChatSession(400);
-            greg.chatToOwner(owner, GregSpeech.proactiveAskFood());
+            greg.chatAmbientToOwner(owner, GregSpeech.proactiveAskFood());
             greg.resetAskFoodCooldown();
             return;
         }
 
         // 2. Перегруз рюкзака (>= 22 из 27 слотов)
         if (greg.canWarnBackpackFull() && greg.countOccupiedBackpackSlots() >= 22) {
-            greg.chatToOwner(owner, GregSpeech.backpackAlmostFull());
+            greg.chatAmbientToOwner(owner, GregSpeech.backpackAlmostFull());
             greg.resetBackpackWarnCooldown();
             return;
         }
 
         // 3. Рутина: AFK (2 мин), почти сломанный инструмент игрока, недосып (фантомы)
         if (greg.canWarnAfk() && greg.getOwnerAfkTicks() >= 2400 && !greg.isRecentlyTalkingWithOwner()) {
-            greg.chatToOwner(owner, GregSpeech.routineAfk());
+            greg.chatAmbientToOwner(owner, GregSpeech.routineAfk());
             greg.resetAfkWarnCooldown();
             return;
         }
@@ -1188,7 +1193,7 @@ public class GregDialogueEngine {
             int max = handNow.getMaxDamage();
             int rem = max - handNow.getDamageValue();
             if (rem > 0 && rem <= Math.max(12, max / 10)) {
-                greg.chatToOwner(owner, GregSpeech.routineLowDurability(handNow.getHoverName().getString(), rem));
+                greg.chatAmbientToOwner(owner, GregSpeech.routineLowDurability(handNow.getHoverName().getString(), rem));
                 greg.resetOwnerToolWarnCooldown();
                 return;
             }
@@ -1197,7 +1202,7 @@ public class GregDialogueEngine {
             int timeSinceRest = sp.getStats().getValue(Stats.CUSTOM.get(Stats.TIME_SINCE_REST));
             if (timeSinceRest >= 72000) {
                 greg.addTrait(GregEntity.RelationshipTrait.RECKLESS, 1);
-                greg.chatToOwner(owner, GregSpeech.routinePhantoms());
+                greg.chatAmbientToOwner(owner, GregSpeech.routinePhantoms());
                 greg.resetPhantomWarnCooldown();
                 return;
             }
@@ -1205,7 +1210,7 @@ public class GregDialogueEngine {
 
         // 4. Опасность рядом с игроком (TNT/лава у базы, лава рядом с ногами, крутой обрыв)
         if (greg.canWarnHazard() && isOwnerNearHazard(greg, owner)) {
-            greg.chatToOwner(owner, GregSpeech.ownerNearHazard());
+            greg.chatAmbientToOwner(owner, GregSpeech.ownerNearHazard());
             greg.resetHazardCooldown();
             return;
         }
@@ -1266,26 +1271,36 @@ public class GregDialogueEngine {
         }
     }
 
-    private static String handlePronounGoThere(GregEntity greg) {
+    public record ActionReply(boolean ok, String reply) {}
+
+    public static ActionReply executeVoiceApology(GregEntity greg) {
+        boolean wasOnStrike = handleApologyState(greg);
+        String msg = (wasOnStrike ? "Забастовка снята. " : "Извинения приняты. ")
+                + "Настроение: " + greg.getMood() + ". "
+                + (wasOnStrike ? GregSpeech.strikeForgivenApology() : GregSpeech.chatSorry());
+        return new ActionReply(true, msg);
+    }
+
+    public static ActionReply executePronounGoThere(GregEntity greg) {
         BlockPos pos = greg.getFreshContextPos();
         String dim = greg.getLastContextDim();
         String label = greg.getLastContextLabel();
         if (pos == null) {
-            return GregSpeech.pronounNoPlace();
+            return new ActionReply(false, GregSpeech.pronounNoPlace());
         }
         String currentDim = greg.level().dimension().location().toString();
         if (dim != null && !dim.equals(currentDim)) {
-            return GregSpeech.memoryPlaceOtherDim(label);
+            return new ActionReply(false, GregSpeech.memoryPlaceOtherDim(label));
         }
         int dist = (int) Math.round(Math.sqrt(greg.blockPosition().distSqr(pos)));
         if (dist > 180) {
-            return formatMemoryPlace(greg, label, pos, dim, currentDim);
+            return new ActionReply(false, formatMemoryPlace(greg, label, pos, dim, currentDim));
         }
         greg.startGoContextPos(pos);
-        return GregSpeech.pronounGoingThere(label);
+        return new ActionReply(true, GregSpeech.pronounGoingThere(label));
     }
 
-    private static String handlePronounAttack(GregEntity greg, ServerPlayer player) {
+    public static ActionReply executePronounAttack(GregEntity greg, ServerPlayer player) {
         LivingEntity target = findLookedAtEntity(greg, player, 16.0);
         if (target == null) {
             LivingEntity lastHurt = player.getLastHurtMob();
@@ -1299,16 +1314,24 @@ public class GregDialogueEngine {
             }
         }
         if (target == null) {
-            return GregSpeech.pronounNoTarget();
+            return new ActionReply(false, GregSpeech.pronounNoTarget());
         }
         if (target instanceof Creeper) {
-            return GregSpeech.pronounRefuseCreeper();
+            return new ActionReply(false, GregSpeech.pronounRefuseCreeper());
         }
         if (target instanceof Mob mob && mob.isAlive()) {
             greg.setTarget(mob);
-            return GregSpeech.pronounAttackTarget(mob.getName().getString());
+            return new ActionReply(true, GregSpeech.pronounAttackTarget(mob.getName().getString()));
         }
-        return GregSpeech.pronounNoTarget();
+        return new ActionReply(false, GregSpeech.pronounNoTarget());
+    }
+
+    private static String handlePronounGoThere(GregEntity greg) {
+        return executePronounGoThere(greg).reply();
+    }
+
+    private static String handlePronounAttack(GregEntity greg, ServerPlayer player) {
+        return executePronounAttack(greg, player).reply();
     }
 
     private static LivingEntity findLookedAtEntity(GregEntity greg, ServerPlayer player, double maxDist) {

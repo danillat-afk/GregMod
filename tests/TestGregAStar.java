@@ -228,6 +228,21 @@ public class TestGregAStar {
         }
         check("StepProgressTracker water grace at 60 ticks", !stuckAt60Water, "stuck too early in water");
 
+        // 11. Fence gate detour: prefer walking 4 blocks sideways through gate over pillaring over fence
+        MapGrid fence = new MapGrid(GregAStar.AIR);
+        fence.fill(-6, 0, -6, 6, 0, 6, GregAStar.SOLID);
+        fence.fill(-6, 1, 0, 6, 2, 0, GregAStar.SOLID); // 2-high fence wall
+        fence.set(4, 1, 0, GregAStar.DOOR); // gate 4 blocks to the side
+        fence.set(4, 2, 0, GregAStar.DOOR);
+        GregAStar.PlanResult gateRes = GregAStar.plan(
+                fence, 0, 1, -2, 0, 1, 2,
+                new GregAStar.PlanOptions(true, false, 1, 2500, 50_000_000L, false),
+                Set.of()
+        );
+        check("fence gate detour avoids pillaring",
+                gateRes.reachedGoal() && !gateRes.usedBuildOrBreak(),
+                "reached=" + gateRes.reachedGoal() + " mod=" + gateRes.usedBuildOrBreak());
+
         System.out.println("TestGregAStar: " + passed + " passed, " + failed + " failed.");
         if (failed > 0) {
             System.exit(1);

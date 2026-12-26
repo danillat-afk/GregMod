@@ -318,7 +318,7 @@ public final class GregAStar {
                     && (isSolidSupport(nBelow) || nBelow == WATER || nFeet == WATER)) {
                 double cost = 1.0;
                 if (nFeet == WATER || nBelow == WATER) cost += 1.2;
-                if (nFeet == DOOR || nHead == DOOR) cost += 0.6;
+                if (nFeet == DOOR || nHead == DOOR) cost += 0.3;
                 relax(nodes, open, cur, nx, y, nz, cost, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
                         MoveType.WALK, null, 0, 0, 0, false);
             }
@@ -329,7 +329,7 @@ public final class GregAStar {
                     && isPassable(nHead) && isPassable(nAboveHead)
                     && isPassable(curAboveHead)) {
                 double cost = inWater ? 2.2 : 1.5;
-                if (nHead == DOOR || nAboveHead == DOOR) cost += 0.6;
+                if (nHead == DOOR || nAboveHead == DOOR) cost += 0.3;
                 relax(nodes, open, cur, nx, y + 1, nz, cost, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
                         inWater ? MoveType.SWIM_UP : MoveType.ASCEND, null, 0, 0, 0, false);
             }
@@ -387,7 +387,8 @@ public final class GregAStar {
             if (opts.allowPlace() && onGround
                     && isPassable(nFeet) && isPassable(nHead)
                     && (nBelow == AIR || nBelow == WATER)) {
-                relax(nodes, open, cur, nx, y, nz, 5.0, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
+                double bridgeCost = opts.preferClimb() ? 6.0 : 11.0;
+                relax(nodes, open, cur, nx, y, nz, bridgeCost, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
                         MoveType.BRIDGE, null, nx, y - 1, nz, true);
             }
 
@@ -396,7 +397,8 @@ public final class GregAStar {
                     && isPassable(curAboveHead)
                     && (nFeet == AIR || nFeet == WATER)
                     && isPassable(nHead) && isPassable(nAboveHead)) {
-                relax(nodes, open, cur, nx, y + 1, nz, 6.5, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
+                double ascendPlaceCost = opts.preferClimb() ? 7.0 : 14.0;
+                relax(nodes, open, cur, nx, y + 1, nz, ascendPlaceCost, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
                         MoveType.PLACE_ASCEND, null, nx, y, nz, true);
             }
 
@@ -469,12 +471,13 @@ public final class GregAStar {
         if (opts.allowPlace() && onGround && curFeet == AIR
                 && grid.getBlock(x, y + 1, z) == AIR
                 && grid.isLoaded(x, y + 1, z)) {
+            double pillarBaseCost = opts.preferClimb() ? 7.0 : 16.0;
             if (curAboveHead == AIR) {
-                relax(nodes, open, cur, x, y + 1, z, 6.0, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
+                relax(nodes, open, cur, x, y + 1, z, pillarBaseCost, gx, gy, gz, opts.preferClimb(), opts.allowBreak(),
                         MoveType.PILLAR_UP, null, x, y, z, true);
             } else if (opts.allowBreak() && curAboveHead == SOLID && grid.canBreak(x, y + 2, z)) {
                 double breakCost = 5.5 * Math.max(0.5, grid.breakCostMultiplier(x, y + 2, z));
-                relax(nodes, open, cur, x, y + 1, z, 6.0 + breakCost, gx, gy, gz, opts.preferClimb(), true,
+                relax(nodes, open, cur, x, y + 1, z, pillarBaseCost + breakCost, gx, gy, gz, opts.preferClimb(), true,
                         MoveType.PILLAR_UP, new int[]{x, y + 2, z}, x, y, z, true);
             }
         }

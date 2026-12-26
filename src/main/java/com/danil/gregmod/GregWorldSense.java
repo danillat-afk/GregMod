@@ -387,24 +387,31 @@ public final class GregWorldSense {
                 if (uniqueChests.isEmpty()) {
                     chestsNote = chestsFocus ? " Сундуки пока не привязаны." : "";
                 } else {
-                    Map<String, Integer> chCounts = new LinkedHashMap<>();
+                    List<String> perChestSummaries = new ArrayList<>();
                     int unloaded = 0;
-                    for (BlockPos pos : uniqueChests.keySet()) {
+                    for (var entry : uniqueChests.entrySet()) {
+                        BlockPos pos = entry.getKey();
+                        String label = entry.getValue();
                         if (!greg.level().hasChunkAt(pos)) {
                             unloaded++;
                             continue;
                         }
                         Container c = greg.getContainerAtPublic(pos);
                         if (c == null) continue;
+                        Map<String, Integer> oneChest = new LinkedHashMap<>();
                         for (int i = 0; i < c.getContainerSize(); i++) {
                             ItemStack st = c.getItem(i);
                             if (st.isEmpty()) continue;
-                            chCounts.merge(st.getHoverName().getString(), st.getCount(), Integer::sum);
+                            oneChest.merge(st.getHoverName().getString(), st.getCount(), Integer::sum);
+                        }
+                        String s = formatTopEntries(oneChest, 6);
+                        if (!s.isEmpty()) {
+                            perChestSummaries.add(label + " (" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "): " + s);
                         }
                     }
-                    String chSummary = formatTopEntries(chCounts, 6);
-                    if (!chSummary.isEmpty()) {
-                        chestsNote = " В сундуках: " + chSummary + (unloaded > 0 ? " (ещё " + unloaded + " далеко)." : ".");
+                    if (!perChestSummaries.isEmpty()) {
+                        chestsNote = " В сундуках: " + String.join("; ", perChestSummaries)
+                                + (unloaded > 0 ? " (ещё " + unloaded + " далеко)." : ".");
                     } else if (chestsFocus) {
                         chestsNote = unloaded > 0
                                 ? (" Сундуки далеко (" + unloaded + " не прогружены).")

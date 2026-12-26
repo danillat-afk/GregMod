@@ -379,6 +379,17 @@ public final class GregItemLexicon {
         return false;
     }
 
+    private static final Set<String> GEAR_PATH_TOKENS = Set.of(
+            "sword", "pickaxe", "axe", "shovel", "hoe",
+            "helmet", "chestplate", "leggings", "boots",
+            "armor", "shield", "bow", "crossbow", "trident",
+            "mace", "fishing_rod"
+    );
+
+    private static final Set<String> GOLDEN_FOOD_PATHS = Set.of(
+            "golden_apple", "enchanted_golden_apple", "golden_carrot", "glistering_melon_slice"
+    );
+
     public static boolean matchesRegistryOrName(String registryPath, String hoverName, String rawQuery) {
         List<String> tokens = extractMeaningfulTokens(rawQuery);
         if (tokens.isEmpty()) {
@@ -387,6 +398,16 @@ public final class GregItemLexicon {
         String normHover = normalize(hoverName);
         String normPath = registryPath == null ? "" : registryPath.toLowerCase(Locale.ROOT).replace(':', '_');
         String spacedPath = normPath.replace('_', ' ');
+
+        // Prevent bare material queries ("алмазы", "железо", "кожа", "золото")
+        // from falsely matching tools/armor ("diamond_pickaxe", "iron_hoe", "leather_boots")
+        // or golden food ("golden_apple").
+        if (isGearItemPath(normPath) && !queryMentionsGear(tokens)) {
+            return false;
+        }
+        if (GOLDEN_FOOD_PATHS.contains(normPath) && !queryMentionsGoldenFood(tokens)) {
+            return false;
+        }
 
         for (String tok : tokens) {
             boolean matched = false;
@@ -420,6 +441,49 @@ public final class GregItemLexicon {
             }
         }
         return true;
+    }
+
+    private static boolean isGearItemPath(String normPath) {
+        if (normPath.isEmpty()) return false;
+        for (String g : GEAR_PATH_TOKENS) {
+            if (g.contains("_")) {
+                if (normPath.contains(g)) return true;
+            } else {
+                String[] parts = normPath.split("_");
+                for (String p : parts) {
+                    if (p.equals(g)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean queryMentionsGear(List<String> tokens) {
+        for (String tok : tokens) {
+            if (GEAR_PATH_TOKENS.contains(tok)) return true;
+            if (tok.startsWith("оружи") || tok.startsWith("инструмент") || tok.startsWith("брон")
+                    || tok.startsWith("шмот") || tok.startsWith("снаряж") || tok.startsWith("экипир")) {
+                return true;
+            }
+            for (String mcTok : lookupMcTokens(tok)) {
+                if (GEAR_PATH_TOKENS.contains(mcTok)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean queryMentionsGoldenFood(List<String> tokens) {
+        for (String tok : tokens) {
+            if (tok.equals("apple") || tok.equals("carrot") || tok.equals("melon")
+                    || tok.startsWith("яблок") || tok.startsWith("морков") || tok.startsWith("арбуз")
+                    || tok.startsWith("еда") || tok.startsWith("еды") || tok.startsWith("еду")
+                    || tok.startsWith("ломтик")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean containsRegistryToken(String normPath, String mcTok) {

@@ -129,7 +129,7 @@ public class GregSpeech {
             "Ок, ща наебашу {amount} шт. Наконец-то нормальный инструмент дал.",
             "Выдвигаюсь на лесоповал, цель: {amount} шт. Держитесь, брёвна сраные.",
             "Ладно, {amount} шт. так {amount} шт. Погнали пиздить природу.",
-            "Принял, {amount} брёвен. Устрою этим дубам личный апокалипсис.",
+            "Принял, {logs}. Устрою этим деревьям личный апокалипсис.",
             "Окей, {amount} шт. С топором это даже не работа, а кайф.",
             "Иду рубить {amount} шт. Не скучай, я быстро расхуярю тут всё."
     };
@@ -137,7 +137,7 @@ public class GregSpeech {
     private static final String[] CHOP_START_BARE = {
             "Серьёзно, {amount} шт. голыми руками? Ты ебанутый? Ладно, пошёл ломать кулаки.",
             "Дать мне топор? Не, нахуя. Пойду долбить {amount} шт. руками, я ж мазохист.",
-            "Охуенное задание — {amount} брёвен без инструмента. Потом сам мне гипс наложишь.",
+            "Охуенное задание — {logs} без инструмента. Потом сам мне гипс наложишь.",
             "Пошёл добывать {amount} шт. Кулаки уже ноют, спасибо, друг сраный.",
             "Блять, {amount} дерева кулаками... Ты меня точно ненавидишь.",
             "Ладно, пойду хуярить стволы руками ({amount} шт.). Но это чисто из любви к тебе."
@@ -145,7 +145,7 @@ public class GregSpeech {
 
     private static final String[] CHOP_DONE = {
             "Готово, босс! Нарубил {amount} шт. Я вообще ебучая машина.",
-            "Всё, {amount} брёвен готово. Спина отваливается, но я справился.",
+            "Всё, {logs} готово. Спина отваливается, но я справился.",
             "Есть {amount} шт. Лес официально желает мне сдохнуть.",
             "Срубил {amount} шт. Давай уже медаль, или хотя бы топор нормальный.",
             "Заебись, {amount} шт. в кармане. Можно и премию выписать.",
@@ -499,10 +499,10 @@ public class GregSpeech {
     };
 
     private static final String[] TOOL_BROKEN = {
-            "Ну вот и всё — {item} накрылся пиздой! Давай новый.",
+            "Ну вот и всё — {item} вдребезги! Давай замену.",
             "Сломал {item}. Я не виноват, оно само развалилось!",
             "Минус {item}. Вдребезги нахуй. Руки теперь пустые.",
-            "Всё, отработал {item}. Похороним с почестями?"
+            "Всё, отработал инструмент ({item}). Похороним с почестями?"
     };
 
     // =========================================================================
@@ -825,13 +825,13 @@ public class GregSpeech {
 
     private static final String[] CHOP_ANGRY = {
             "Блять, опять батрачить ({amount} шт.)... Ладно, но осадочек остался.",
-            "Иду валить твои {amount} брёвен. Радуйся, эксплуататор хуев.",
+            "Иду валить твои {logs}. Радуйся, эксплуататор хуев.",
             "Сам бы топор взял разок... Пошёл пилить {amount} шт.",
             "Ладно, нарублю тебе {amount} шт., но учти — я это запомню."
     };
 
     private static final String[] CHOP_BRO = {
-            "Легко, братан! Ща наебашу {amount} брёвен в лучшем виде.",
+            "Легко, братан! Ща наебашу {logs} в лучшем виде.",
             "Для кореша не жалко — побежал пилить {amount} шт.!",
             "Ща этот лес облысеет: {amount} шт. будут мигом!",
             "Принято, родной! Устрою быструю доставку дров ({amount} шт.)."
@@ -2552,6 +2552,69 @@ public class GregSpeech {
             "Есть точка разгрузки: X:{x} Y:{y} Z:{z}."
     };
 
+    private static final String[] WAND_BOUND_FURNACE_TYPED = {
+            "Привязал {type} ({x}, {y}, {z})! Захочешь переплавить или пожарить — жми в меню или пиши.",
+            "Отлично, отметил {type} ({x}, {y}, {z})!",
+            "{type} привязана: X:{x} Y:{y} Z:{z}. Жду работу!"
+    };
+
+    private static final String[] SMELT_WRONG_FURNACE = {
+            "Тут только {type}, а то, что лежит в рюкзаке, в ней не плавится.",
+            "В рюкзаке есть сырьё, но для него не подходит {type}. Поставь обычную печь или нужную рядом!",
+            "Не могу запихнуть это в блок «{type}» — нужна другая печка."
+    };
+
+    private static final String[] TAKE_FURNACE_START = {
+            "Погнал к печке забирать готовое.",
+            "Иду вытаскивать добро из печи, пока не остыло!",
+            "Принято, проверю печки и заберу всё готовое."
+    };
+
+    private static final String[] TAKE_FURNACE_EMPTY = {
+            "В печках сейчас пусто — готового ничего нет.",
+            "Заглянул бы, но готовых {item} в печках нет.",
+            "Пусто в выходном слоте печей — либо не дожарилось, либо уже всё забрали."
+    };
+
+    private static final String[] TAKE_FURNACE_DONE = {
+            "Забрал из печки: {summary} ({amount} шт.).",
+            "Выгрузил из печек готовое: {summary} ({amount} шт.)!",
+            "Всё с пылу с жару у меня в рюкзаке: {summary} ({amount} шт.)."
+    };
+
+    private static final String[] TAKE_CHEST_START = {
+            "Иду к сундуку забрать: {item}.",
+            "Погнал пороюсь в сундуках за «{item}».",
+            "Принято, сейчас достану из сундука: {item}."
+    };
+
+    private static final String[] TAKE_CHEST_NOT_FOUND = {
+            "В привязанных сундуках нет «{item}».",
+            "Перерыл сундуки — «{item}» не нашёл.",
+            "Пусто по запросу «{item}» в сундуках рядом."
+    };
+
+    private static final String[] TAKE_CHEST_EMPTY = {
+            "В сундуке пусто, забирать нечего.",
+            "Сундук пуст — только пыль и паутина."
+    };
+
+    private static final String[] TAKE_CHEST_DONE = {
+            "Забрал из сундука: {summary} ({amount} шт.).",
+            "Достал из сундука: {summary} ({amount} шт.)!",
+            "Есть! Взял из сундуков: {summary} ({amount} шт.)."
+    };
+
+    private static final String[] TAKE_CONTAINER_BLOCKED = {
+            "Не смог добраться до контейнера — проход перекрыт.",
+            "Путь к печке или сундуку закрыт, забрать не вышло."
+    };
+
+    private static final String[] TAKE_CONTAINER_FULL = {
+            "Рюкзак забился под завязку — успел забрать {amount} шт.",
+            "Дальше не лезет, карманы полные! Забрал {amount} шт."
+    };
+
     private static final String[] WAND_BOUND_FURNACE = {
             "Привязал печку ({x}, {y}, {z})! Захочешь переплавить или пожарить — жми в меню или пиши.",
             "Отлично, моя кухня теперь тут ({x}, {y}, {z})!",
@@ -2812,6 +2875,34 @@ public class GregSpeech {
         return chopStart(amount, hasTool, GregDialogueEngine.MoodTier.NEUTRAL);
     }
 
+    public static String pluralRu(int n, String one, String few, String many) {
+        int abs = Math.abs(n) % 100;
+        int last = abs % 10;
+        if (abs >= 11 && abs <= 19) return many;
+        if (last == 1) return one;
+        if (last >= 2 && last <= 4) return few;
+        return many;
+    }
+
+    public static String formatLogsRu(int amount) {
+        return amount + " " + pluralRu(amount, "бревно", "бревна", "брёвен");
+    }
+
+    public static String woodNameRu(String woodKey) {
+        if (woodKey == null || woodKey.isBlank()) return "дерево";
+        return switch (woodKey.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "oak" -> "дуб";
+            case "birch" -> "берёзу";
+            case "spruce" -> "ель";
+            case "jungle" -> "тропическое дерево";
+            case "acacia" -> "акацию";
+            case "dark_oak" -> "тёмный дуб";
+            case "mangrove" -> "мангровое дерево";
+            case "cherry" -> "вишню";
+            default -> woodKey;
+        };
+    }
+
     public static String chopStart(int amount, boolean hasTool, GregDialogueEngine.MoodTier tier) {
         String[] pool;
         String key;
@@ -2825,10 +2916,16 @@ public class GregSpeech {
             key = hasTool ? "chopStartTool" : "chopStartBare";
             pool = hasTool ? CHOP_START_TOOL : CHOP_START_BARE;
         }
-        return pick(key, pool).replace("{amount}", String.valueOf(amount));
+        return pick(key, pool)
+                .replace("{amount}", String.valueOf(amount))
+                .replace("{logs}", formatLogsRu(amount));
     }
 
-    public static String chopDone(int amount) { return pick("chopDone", CHOP_DONE).replace("{amount}", String.valueOf(amount)); }
+    public static String chopDone(int amount) {
+        return pick("chopDone", CHOP_DONE)
+                .replace("{amount}", String.valueOf(amount))
+                .replace("{logs}", formatLogsRu(amount));
+    }
     public static String chopPartial(int amount) { return pick("chopPartial", CHOP_PARTIAL).replace("{amount}", String.valueOf(amount)); }
     public static String chopNoTrees() { return pick("chopNoTrees", CHOP_NO_TREES); }
     public static String chopBlocked() { return pick("chopBlocked", CHOP_BLOCKED); }
@@ -3330,6 +3427,15 @@ public class GregSpeech {
     public static String mineAutoStartStairs(int targetY) {
         return pick("mineAutoS", MINE_AUTO_START_STAIRS).replace("{y}", String.valueOf(targetY));
     }
+    private static final String[] MINE_STAIRS_BLOCKED = {
+            "Дальше вниз на Y={y} не пробиться — упёрся в преграду, перехожу на горизонтальный штрек!",
+            "На Y={y} спуск перекрыт — пойду дальше прямо, может руда попадётся."
+    };
+
+    public static String mineStairsBlocked(int y) {
+        return pick("mineStairBlk", MINE_STAIRS_BLOCKED).replace("{y}", String.valueOf(y));
+    }
+
     public static String mineReachedDepth(int y) {
         return pick("mineDepth", MINE_REACHED_DEPTH).replace("{y}", String.valueOf(y));
     }
@@ -3369,6 +3475,44 @@ public class GregSpeech {
     public static String wandBoundFurnace(int x, int y, int z) {
         return pick("wFurn", WAND_BOUND_FURNACE)
                 .replace("{x}", String.valueOf(x)).replace("{y}", String.valueOf(y)).replace("{z}", String.valueOf(z));
+    }
+    public static String wandBoundFurnace(String furnaceTypeAcc, int x, int y, int z) {
+        return pick("wFurnTyped", WAND_BOUND_FURNACE_TYPED)
+                .replace("{type}", furnaceTypeAcc)
+                .replace("{x}", String.valueOf(x)).replace("{y}", String.valueOf(y)).replace("{z}", String.valueOf(z));
+    }
+    public static String smeltWrongFurnace(String furnaceTypeNom) {
+        return pick("smWrongF", SMELT_WRONG_FURNACE).replace("{type}", furnaceTypeNom);
+    }
+    public static String takeFurnaceStart() { return pick("tkFStart", TAKE_FURNACE_START); }
+    public static String takeFurnaceEmpty(String itemQuery) {
+        if (itemQuery == null || itemQuery.isBlank()) {
+            return TAKE_FURNACE_EMPTY[0];
+        }
+        return pick("tkFEmpty", TAKE_FURNACE_EMPTY).replace("{item}", itemQuery);
+    }
+    public static String takeFurnaceDone(String summary, int amount) {
+        return pick("tkFDone", TAKE_FURNACE_DONE)
+                .replace("{summary}", summary)
+                .replace("{amount}", String.valueOf(amount));
+    }
+    public static String takeChestStart(String itemLabel) {
+        return pick("tkCStart", TAKE_CHEST_START)
+                .replace("{item}", (itemLabel == null || itemLabel.isBlank()) ? "вещи" : itemLabel);
+    }
+    public static String takeChestNotFound(String itemLabel) {
+        return pick("tkCNotFound", TAKE_CHEST_NOT_FOUND)
+                .replace("{item}", (itemLabel == null || itemLabel.isBlank()) ? "вещи" : itemLabel);
+    }
+    public static String takeChestEmpty() { return pick("tkCEmpty", TAKE_CHEST_EMPTY); }
+    public static String takeChestDone(String summary, int amount) {
+        return pick("tkCDone", TAKE_CHEST_DONE)
+                .replace("{summary}", summary)
+                .replace("{amount}", String.valueOf(amount));
+    }
+    public static String takeContainerBlocked() { return pick("tkBlocked", TAKE_CONTAINER_BLOCKED); }
+    public static String takeContainerBackpackFull(int amount) {
+        return pick("tkFull", TAKE_CONTAINER_FULL).replace("{amount}", String.valueOf(amount));
     }
     public static String wandPoint1(int x, int y, int z) {
         return pick("wP1", WAND_POINT1)

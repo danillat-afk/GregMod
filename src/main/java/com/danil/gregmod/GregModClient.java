@@ -4,6 +4,7 @@ import com.danil.gregmod.voice.GregVoicePayloads;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -14,10 +15,18 @@ import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.MenuScreens;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.geom.ModelLayers;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.entity.HumanoidMobRenderer;
 import net.minecraft.client.renderer.entity.layers.HumanoidArmorLayer;
 import net.minecraft.client.renderer.entity.layers.ItemInHandLayer;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.vehicle.Boat;
+import net.minecraft.world.item.FishingRodItem;
+import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
 import javax.imageio.IIOImage;
@@ -35,6 +44,8 @@ public class GregModClient implements ClientModInitializer {
 
     private static final ResourceLocation GREG_SKIN =
             ResourceLocation.fromNamespaceAndPath(GregMod.MOD_ID, "textures/entity/greg.png");
+    private static final ResourceLocation FISHING_HOOK_TEX =
+            ResourceLocation.withDefaultNamespace("textures/entity/fishing_hook.png");
 
     private static final long CLIENT_VISION_COOLDOWN_MS = 8_000L;
     private static final int VISION_MAX_W = 480;
@@ -127,7 +138,23 @@ public class GregModClient implements ClientModInitializer {
 
                     @Override
                     protected void scale(GregEntity entity, PoseStack poseStack, float partialTick) {
-                        poseStack.scale(1.18f, 0.90f, 1.18f);
+                        if (entity.getVehicle() instanceof Boat) {
+                            poseStack.scale(0.96f, 0.86f, 0.96f);
+                            poseStack.translate(0.0f, -0.04f, 0.22f);
+                        } else {
+                            poseStack.scale(1.18f, 0.90f, 1.18f);
+                        }
+                    }
+
+                    @Override
+                    public void render(GregEntity entity, float entityYaw, float partialTick,
+                                       PoseStack poseStack, MultiBufferSource bufferSource, int packedLight) {
+                        super.render(entity, entityYaw, partialTick, poseStack, bufferSource, packedLight);
+                        if (entity.isFishingLineCastSynced()
+                                && entity.getMainHandItem().getItem() instanceof FishingRodItem) {
+                            renderGregFishingBobber(entity, partialTick, poseStack, bufferSource, packedLight,
+                                    this.entityRenderDispatcher.cameraOrientation());
+                        }
                     }
 
                     @Override
@@ -136,6 +163,73 @@ public class GregModClient implements ClientModInitializer {
                     }
                 }
         );
+    }
+
+    private static void renderGregFishingBobber(
+            GregEntity entity,
+            float partialTick,
+            PoseStack poseStack,
+            MultiBufferSource bufferSource,
+            int packedLight,
+            org.joml.Quaternionf cameraRot
+    ) {
+        BlockPos waterPos = entity.getFishingWaterPosSynced();
+        if (waterPos == null || waterPos.equals(BlockPos.ZERO)) {
+            return;
+        }
+        double ex = Mth.lerp(partialTick, entity.xo, entity.getX());
+        double ey = Mth.lerp(partialTick, entity.yo, entity.getY());
+        double ez = Mth.lerp(partialTick, entity.zo, entity.getZ());
+
+        double bobOffset = entity.isFishingBitingSynced()
+                ? -0.18
+                : Math.sin((entity.tickCount + partialTick) * 0.16) * 0.04;
+        float bx = (float) ((waterPos.getX() + 0.5) - ex);
+        float by = (float) ((waterPos.getY() + 0.90 + bobOffset) - ey);
+        float bz = (float) ((waterPos.getZ() + 0.5) - ez);
+
+        // Compute rod tip relative to entity origin in right hand
+        float bodyYawRad = Mth.lerp(partialTick, entity.yBodyRotO, entity.yBodyRot) * ((float) Math.PI / 180.0f);
+        double sinY = Mth.sin(bodyYawRad);
+        double cosY = Mth.cos(bodyYawRad);
+        float sx = (float) (-cosY * 0.42 - sinY * 0.65);
+        float sy = 1.25f;
+        float sz = (float) (-sinY * 0.42 + cosY * 0.65);
+
+        // 1. Render sagging fishing line (12 segments)
+        poseStack.pushPose();
+        Matrix4f lineMat = poseStack.last().pose();
+        VertexConsumer lineBuf = bufferSource.getBuffer(RenderType.lineStrip());
+        int segments = 12;
+        for (int i = 0; i <= segments; i++) {
+            float t = i / (float) segments;
+            float dx = bx - sx;
+            float dy = by - sy;
+            float dz = bz - sz;
+            float lx = sx + dx * t;
+            float ly = sy + dy * (t * t + t) * 0.5f + 0.25f * t * (1.0f - t);
+            float lz = sz + dz * t;
+            lineBuf.addVertex(lineMat, lx, ly, lz).setColor(0, 0, 0, 255).setNormal(0.0f, 1.0f, 0.0f);
+        }
+        poseStack.popPose();
+
+        // 2. Render camera-facing bobber sprite
+        poseStack.pushPose();
+        poseStack.translate(bx, by, bz);
+        poseStack.scale(0.5f, 0.5f, 0.5f);
+        poseStack.mulPose(cameraRot);
+        PoseStack.Pose pose = poseStack.last();
+        Matrix4f bobMat = pose.pose();
+        VertexConsumer bobBuf = bufferSource.getBuffer(RenderType.entityCutout(FISHING_HOOK_TEX));
+        bobBuf.addVertex(bobMat, -0.5f, -0.5f, 0.0f).setColor(255, 255, 255, 255).setUv(0.0f, 1.0f)
+                .setOverlay(OverlayTexture.NO_OVERLAY).setLight(packedLight).setNormal(pose, 0.0f, 1.0f, 0.0f);
+        bobBuf.addVertex(bobMat, 0.5f, -0.5f, 0.0f).setColor(255, 255, 255, 255).setUv(1.0f, 1.0f)
+                .setOverlay(OverlayTexture.NO_OVERLAY).setLight(packedLight).setNormal(pose, 0.0f, 1.0f, 0.0f);
+        bobBuf.addVertex(bobMat, 0.5f, 0.5f, 0.0f).setColor(255, 255, 255, 255).setUv(1.0f, 0.0f)
+                .setOverlay(OverlayTexture.NO_OVERLAY).setLight(packedLight).setNormal(pose, 0.0f, 1.0f, 0.0f);
+        bobBuf.addVertex(bobMat, -0.5f, 0.5f, 0.0f).setColor(255, 255, 255, 255).setUv(0.0f, 0.0f)
+                .setOverlay(OverlayTexture.NO_OVERLAY).setLight(packedLight).setNormal(pose, 0.0f, 1.0f, 0.0f);
+        poseStack.popPose();
     }
 
     private static void sendVisionReply(net.minecraft.client.Minecraft client, int reqId, byte[] jpegBytes) {

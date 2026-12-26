@@ -92,6 +92,8 @@ public final class GregAiService {
             int inputTpmLimit
     ) {}
 
+    private static final ConcurrentHashMap<UUID, Boolean> PLAYER_SUBTITLES = new ConcurrentHashMap<>();
+
     private static final class Config {
         boolean aiEnabled = true;
         String apiKey = "";
@@ -105,8 +107,8 @@ public final class GregAiService {
         Integer voiceRadiusBlocks = 24;
         Boolean voiceSubtitles = true;
         Integer voiceIdleTimeoutSeconds = 60;
-        Integer voiceCompressionTriggerTokens = 25600;
-        Integer voiceCompressionTargetTokens = 12800;
+        Integer voiceCompressionTriggerTokens = 12000;
+        Integer voiceCompressionTargetTokens = 5500;
         Integer voiceInputTpmLimit = 65000;
     }
 
@@ -195,16 +197,24 @@ public final class GregAiService {
                 cfg.voiceSubtitles = parsed.voiceSubtitles != null ? parsed.voiceSubtitles : true;
                 cfg.voiceIdleTimeoutSeconds = clamp(
                         parsed.voiceIdleTimeoutSeconds != null ? parsed.voiceIdleTimeoutSeconds : 60, 15, 300);
-                cfg.voiceCompressionTriggerTokens = clamp(
-                        parsed.voiceCompressionTriggerTokens != null ? parsed.voiceCompressionTriggerTokens : 25600,
-                        8000, 100000);
+                int rawTrigger = parsed.voiceCompressionTriggerTokens != null ? parsed.voiceCompressionTriggerTokens : 12000;
+                int rawTarget = parsed.voiceCompressionTargetTokens != null ? parsed.voiceCompressionTargetTokens : 5500;
+                boolean migrateOldDefaults = (rawTrigger == 25600 && rawTarget == 12800);
+                if (migrateOldDefaults) {
+                    rawTrigger = 12000;
+                    rawTarget = 5500;
+                }
+                cfg.voiceCompressionTriggerTokens = clamp(rawTrigger, 6000, 100000);
                 int maxTarget = Math.min(50000, cfg.voiceCompressionTriggerTokens);
-                cfg.voiceCompressionTargetTokens = clamp(
-                        parsed.voiceCompressionTargetTokens != null ? parsed.voiceCompressionTargetTokens : 12800,
-                        4000, maxTarget);
+                cfg.voiceCompressionTargetTokens = clamp(rawTarget, 3000, maxTarget);
                 cfg.voiceInputTpmLimit = clamp(
                         parsed.voiceInputTpmLimit != null ? parsed.voiceInputTpmLimit : 65000,
                         5000, 1000000);
+                if (migrateOldDefaults) {
+                    try {
+                        Files.writeString(configPath, GSON.toJson(cfg), StandardCharsets.UTF_8);
+                    } catch (Exception ignored) {}
+                }
             }
         } catch (Exception e) {
             LOGGER.warn("Не удалось прочитать config/gregmod.json ({}). Используются настройки по умолчанию.", e.getMessage());
@@ -236,10 +246,30 @@ public final class GregAiService {
                 clamp(c.voiceRadiusBlocks != null ? c.voiceRadiusBlocks : 24, 4, 64),
                 c.voiceSubtitles == null || c.voiceSubtitles,
                 clamp(c.voiceIdleTimeoutSeconds != null ? c.voiceIdleTimeoutSeconds : 60, 15, 300),
-                clamp(c.voiceCompressionTriggerTokens != null ? c.voiceCompressionTriggerTokens : 25600, 8000, 100000),
-                clamp(c.voiceCompressionTargetTokens != null ? c.voiceCompressionTargetTokens : 12800, 4000, 50000),
+                clamp(c.voiceCompressionTriggerTokens != null ? c.voiceCompressionTriggerTokens : 12000, 6000, 100000),
+                clamp(c.voiceCompressionTargetTokens != null ? c.voiceCompressionTargetTokens : 5500, 3000, 50000),
                 clamp(c.voiceInputTpmLimit != null ? c.voiceInputTpmLimit : 65000, 5000, 1000000)
         );
+    }
+
+    public static boolean isVoiceSubtitlesEnabled(UUID playerId) {
+        if (playerId != null) {
+            Boolean perPlayer = PLAYER_SUBTITLES.get(playerId);
+            if (perPlayer != null) {
+                return perPlayer;
+            }
+        }
+        return getVoiceConfig().subtitles();
+    }
+
+    public static boolean toggleVoiceSubtitles(UUID playerId) {
+        if (playerId == null) {
+            return toggleVoiceSubtitles();
+        }
+        boolean current = isVoiceSubtitlesEnabled(playerId);
+        boolean next = !current;
+        PLAYER_SUBTITLES.put(playerId, next);
+        return next;
     }
 
     public static synchronized boolean toggleVoiceSubtitles() {
@@ -288,14 +318,19 @@ public final class GregAiService {
             m.put("статус", "ЗАБАСТОВКА");
         }
         m.put("дело", GregDialogueEngine.describeModeRu(greg.getMode()));
+        m.put("поз", greg.describePositionRelativeForAi(player));
         m.put("рука", describeItem(greg.getMainHandItem()));
         String equipped = greg.describeEquippedForAi();
         if (!equipped.isEmpty()) {
             m.put("надето", equipped);
         }
         m.put("рюк", greg.countOccupiedBackpackSlots() + "/27");
-        m.put("рюкПредм", greg.describeBackpackCompactForAi(8));
+        m.put("рюкПредм", greg.describeBackpackCompactForAi(6));
         m.put("уИгрока", GregItemCatalog.describeHandsForAi(player));
+        String lastKilled = greg.getRecentKilledMobSummary();
+        if (!lastKilled.isEmpty()) {
+            m.put("убил", lastKilled);
+        }
         String structLabel = greg.getActiveStructureLabel();
         if (!structLabel.isEmpty()) {
             m.put("место", structLabel);
@@ -1033,7 +1068,7 @@ public final class GregAiService {
                 int st = greg.rememberFact(fact);
                 if (st > 0) greg.chatToOwner(player, hasAiText ? aiText : GregSpeech.memorySaved(fact));
                 else if (st == 0) greg.chatToOwner(player, GregSpeech.memoryAlreadyKnown(fact));
-                else greg.chatToOwner(player, GregSpeech.visionFailed());
+                else greg.chatToOwner(player, GregSpeech.memoryEmpty());
                 return st > 0 && hasAiText;
             }
             case "FORGET_FACT" -> {
@@ -1212,6 +1247,11 @@ public final class GregAiService {
             sb.append(" ЗАБАСТОВКА");
         }
         sb.append(" дело:").append(GregDialogueEngine.describeModeRu(greg.getMode()));
+        sb.append(" поз:").append(greg.describePositionRelativeForAi(player));
+        String lastKilled = greg.getRecentKilledMobSummary();
+        if (!lastKilled.isEmpty()) {
+            sb.append(" убил:").append(lastKilled);
+        }
         sb.append(" рука:").append(describeItem(greg.getMainHandItem()));
         String equipped = greg.describeEquippedForAi();
         if (!equipped.isEmpty()) {

@@ -448,6 +448,18 @@ public class TestAuditParser {
         expect("смотри что у меня в руках", GregCommandParser.Action.INSPECT_HAND);
         expect("че это за блок", GregCommandParser.Action.INSPECT_LOOKED);
 
+        // 18. Material vs gear/golden-food disambiguation in GregItemLexicon
+        check("lexicon diamond != diamond_pickaxe", !GregItemLexicon.matchesRegistryOrName("diamond_pickaxe", "Алмазная кирка", "алмазы"), "must not match pickaxe");
+        check("lexicon diamond == diamond", GregItemLexicon.matchesRegistryOrName("diamond", "Алмаз", "алмазы"), "must match diamond");
+        check("lexicon diamond == diamond_ore", GregItemLexicon.matchesRegistryOrName("diamond_ore", "Алмазная руда", "алмазы"), "must match diamond_ore");
+        check("lexicon diamond_pickaxe query still matches", GregItemLexicon.matchesRegistryOrName("diamond_pickaxe", "Алмазная кирка", "алмазная кирка"), "must match pickaxe");
+        check("lexicon iron != iron_hoe", !GregItemLexicon.matchesRegistryOrName("iron_hoe", "Железная мотыга", "железо"), "must not match hoe");
+        check("lexicon iron == iron_ingot", GregItemLexicon.matchesRegistryOrName("iron_ingot", "Железный слиток", "железо"), "must match ingot");
+        check("lexicon leather != leather_boots", !GregItemLexicon.matchesRegistryOrName("leather_boots", "Кожаные ботинки", "кожа"), "must not match boots");
+        check("lexicon leather_boots query still matches", GregItemLexicon.matchesRegistryOrName("leather_boots", "Кожаные ботинки", "кожаные ботинки"), "must match boots");
+        check("lexicon gold != golden_apple", !GregItemLexicon.matchesRegistryOrName("golden_apple", "Золотое яблоко", "золото"), "must not match golden_apple");
+        check("lexicon gold == gold_ingot", GregItemLexicon.matchesRegistryOrName("gold_ingot", "Золотой слиток", "золото"), "must match gold_ingot");
+
         System.out.println("TestAuditParser: " + passed + " passed, " + failed + " failed.");
         if (failed > 0) {
             System.exit(1);
